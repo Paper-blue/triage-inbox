@@ -1748,6 +1748,7 @@ export interface SnapshotInput {
   focusedWorkspaceName?: string | null
   state: TriagePersistedState
   defaultScope: 'all' | 'focused'
+  defaultTimeWindow?: import('./protocol').TimeWindow
   seedRecentHours: number
   now: number
   degraded?: boolean
@@ -1791,6 +1792,7 @@ export function buildTriageSnapshot(input: SnapshotInput): SnapshotBuildResult {
     focusedWorkspaceId,
     focusedWorkspaceName,
     defaultScope,
+    defaultTimeWindow,
     seedRecentHours,
     now,
     degraded = false
@@ -2509,6 +2511,7 @@ export function buildTriageSnapshot(input: SnapshotInput): SnapshotBuildResult {
     generatedAt: now,
     focusedWorkspaceKey,
     defaultScope,
+    ...(defaultTimeWindow ? { defaultTimeWindow } : {}),
     counts: {
       approvals: approvals.length,
       reviews: reviews.length,

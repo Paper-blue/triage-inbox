@@ -1,4 +1,10 @@
-import type { ArchivedItem, ApprovalItem, TriageSnapshot } from './protocol'
+import type { ArchivedItem, ApprovalItem, TimeWindow, TriageSnapshot } from './protocol'
+
+const VALID_TIME_WINDOWS: ReadonlySet<string> = new Set(['all', '24h', '3d', '7d', '30d'])
+
+function normalizeOptionalTimeWindow(val: unknown): TimeWindow | undefined {
+  return typeof val === 'string' && VALID_TIME_WINDOWS.has(val) ? (val as TimeWindow) : undefined
+}
 
 export const STORAGE_KEY = 'triage.state.v1'
 export const CACHE_KEY = 'triage.cache.v1'
@@ -278,10 +284,12 @@ export function hydrateCachedSnapshot(raw: unknown): TriageSnapshot | null {
     return null
   }
   const counts = isPlainRecord(raw.counts) ? raw.counts : {}
+  const defaultTimeWindow = normalizeOptionalTimeWindow(raw.defaultTimeWindow)
   const snap: TriageSnapshot = {
     generatedAt: raw.generatedAt,
     focusedWorkspaceKey: typeof raw.focusedWorkspaceKey === 'string' ? raw.focusedWorkspaceKey : null,
     defaultScope: raw.defaultScope === 'focused' ? 'focused' : 'all',
+    ...(defaultTimeWindow ? { defaultTimeWindow } : {}),
     counts: {
       approvals: safeOptionalInt(counts.approvals) ?? raw.approvals.length,
       reviews: safeOptionalInt(counts.reviews) ?? raw.reviews.length,
@@ -562,6 +570,7 @@ export function capSnapshotForStorage(
       generatedAt: snapshot.generatedAt,
       focusedWorkspaceKey: null,
       defaultScope: snapshot.defaultScope,
+      ...(snapshot.defaultTimeWindow ? { defaultTimeWindow: snapshot.defaultTimeWindow } : {}),
       counts: snapshot.counts,
       workspaces: [],
       approvals: [],

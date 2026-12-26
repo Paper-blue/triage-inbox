@@ -69,6 +69,7 @@ function makeMockElement(id = '', dataset: Record<string, string> = {}) {
 interface BootOptions {
   readFullHandler?: (payload: unknown) => Promise<{ ok: boolean; text: string }>
   snapshotHandler?: () => Promise<TriageSnapshot>
+  settingsValues?: Record<string, unknown>
 }
 
 function bootPanel(initialSnapshot: TriageSnapshot, opts: BootOptions = {}) {
@@ -76,6 +77,11 @@ function bootPanel(initialSnapshot: TriageSnapshot, opts: BootOptions = {}) {
   const requests: Array<{ name: string; payload: unknown }> = []
   const openedExternal: string[] = []
   let onSnapshotPush: ((snap: TriageSnapshot) => void) | null = null
+  let onSettingsChange: ((change: { key: string; value?: unknown }) => void) | null = null
+  const settingsMap: Record<string, unknown> = {
+    themeMode: 'auto',
+    ...(opts.settingsValues ?? {})
+  }
   let bridgeDisposedCount = 0
 
   const tabButtons = [
@@ -155,12 +161,15 @@ function bootPanel(initialSnapshot: TriageSnapshot, opts: BootOptions = {}) {
         }
       }),
       settings: {
-        get: async () => 'auto',
-        onDidChange: () => ({
-          dispose: () => {
-            bridgeDisposedCount += 1
+        get: async (key?: string) => (key ? settingsMap[key] : { ...settingsMap }),
+        onDidChange: (fn: (change: { key: string; value?: unknown }) => void) => {
+          onSettingsChange = fn
+          return {
+            dispose: () => {
+              bridgeDisposedCount += 1
+            }
           }
-        })
+        }
       },
       storage: {
         get: async () => null
@@ -223,6 +232,10 @@ function bootPanel(initialSnapshot: TriageSnapshot, opts: BootOptions = {}) {
     getDocListenerCount: (type: string) => (docListeners.get(type) ?? []).length,
     pushSnapshot(snap: TriageSnapshot) {
       onSnapshotPush?.(snap)
+    },
+    emitSettingChange(key: string, value: unknown) {
+      settingsMap[key] = value
+      onSettingsChange?.({ key, value })
     },
     pressKey(key: string, extra: Record<string, unknown> = {}) {
       for (const fn of [...(windowListeners.get('keydown') ?? [])]) {
@@ -831,6 +844,570 @@ describe('panel keyboard, versioned state, and DOM security', () => {
       questionText: 'Approve staging write?',
       multi: false,
       customText: 'Proceed with staging write'
+    })
+  })
+
+  test('v1.2.0: time range filter (all/24h/3d/7d/30d) filters To Review and Archived accurately while NEVER hiding Needs-you approvals', async () => {
+    const now = Date.now()
+    const HOUR = 3600_000
+    const DAY = 24 * HOUR
+
+    const snap = makeSnapshot({
+      generatedAt: now,
+      counts: { approvals: 1, reviews: 5, unreadReviews: 4, running: 1, archived: 5 },
+      workspaces: [
+        { key: 'bot:local:b1', label: 'Deploy Bot', kind: 'bot', pendingCount: 1, runningCount: 0 },
+        { key: 'bot:local:b2', label: 'Release Bot', kind: 'bot', pendingCount: 5, runningCount: 0 }
+      ],
+      approvals: [
+        {
+          ...makeSnapshot().approvals[0],
+          title: 'Ancient stalled approval (45d)',
+          waitingSince: now - 45 * DAY
+        }
+      ],
+      reviews: [
+        {
+          id: 'session:r-12h',
+          sessionId: 'r-12h',
+          kind: 'chat',
+          title: 'Review 12h ago',
+          sourceName: 'Release Bot',
+          sourceKind: 'bot',
+          botId: 'b2',
+          botName: 'Release Bot',
+          workspaceKey: 'bot:local:b2',
+          summary: 'Recent update.',
+          signature: 'sig-12h',
+          updatedAt: now - 12 * HOUR,
+          seen: false,
+          canReply: true
+        },
+        {
+          id: 'session:r-2d',
+          sessionId: 'r-2d',
+          kind: 'chat',
+          title: 'Review 2d ago',
+          sourceName: 'Release Bot',
+          sourceKind: 'bot',
+          botId: 'b2',
+          botName: 'Release Bot',
+          workspaceKey: 'bot:local:b2',
+          summary: 'Two days old.',
+          signature: 'sig-2d',
+          updatedAt: now - 2 * DAY,
+          seen: false,
+          canReply: true
+        },
+        {
+          id: 'session:r-5d',
+          sessionId: 'r-5d',
+          kind: 'chat',
+          title: 'Review 5d ago',
+          sourceName: 'Release Bot',
+          sourceKind: 'bot',
+          botId: 'b2',
+          botName: 'Release Bot',
+          workspaceKey: 'bot:local:b2',
+          summary: 'Five days old.',
+          signature: 'sig-5d',
+          updatedAt: now - 5 * DAY,
+          seen: true,
+          canReply: true
+        },
+        {
+          id: 'session:r-15d',
+          sessionId: 'r-15d',
+          kind: 'chat',
+          title: 'Review 15d ago',
+          sourceName: 'Release Bot',
+          sourceKind: 'bot',
+          botId: 'b2',
+          botName: 'Release Bot',
+          workspaceKey: 'bot:local:b2',
+          summary: 'Fifteen days old.',
+          signature: 'sig-15d',
+          updatedAt: now - 15 * DAY,
+          seen: false,
+          canReply: true
+        },
+        {
+          id: 'session:r-45d',
+          sessionId: 'r-45d',
+          kind: 'chat',
+          title: 'Review 45d ago',
+          sourceName: 'Release Bot',
+          sourceKind: 'bot',
+          botId: 'b2',
+          botName: 'Release Bot',
+          workspaceKey: 'bot:local:b2',
+          summary: 'Forty-five days old.',
+          signature: 'sig-45d',
+          updatedAt: now - 45 * DAY,
+          seen: false,
+          canReply: true
+        }
+      ],
+      archived: [
+        {
+          id: 'session:a-12h',
+          kind: 'review',
+          title: 'Archived 12h ago',
+          sourceName: 'Release Bot',
+          workspaceKey: 'bot:local:b2',
+          archivedAt: now - 12 * HOUR
+        },
+        {
+          id: 'session:a-2d',
+          kind: 'review',
+          title: 'Archived 2d ago',
+          sourceName: 'Release Bot',
+          workspaceKey: 'bot:local:b2',
+          archivedAt: now - 2 * DAY
+        },
+        {
+          id: 'session:a-5d',
+          kind: 'review',
+          title: 'Archived 5d ago',
+          sourceName: 'Release Bot',
+          workspaceKey: 'bot:local:b2',
+          archivedAt: now - 5 * DAY
+        },
+        {
+          id: 'session:a-15d',
+          kind: 'review',
+          title: 'Archived 15d ago',
+          sourceName: 'Release Bot',
+          workspaceKey: 'bot:local:b2',
+          archivedAt: now - 15 * DAY
+        },
+        {
+          id: 'session:a-45d',
+          kind: 'review',
+          title: 'Archived 45d ago',
+          sourceName: 'Release Bot',
+          workspaceKey: 'bot:local:b2',
+          archivedAt: now - 45 * DAY
+        }
+      ]
+    })
+
+    const panel = bootPanel(snap)
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Open filter bar -> verify all 5 time pills & low-saturation approval hint render
+    panel.byId['btn-filter'].dispatch('click')
+    assert.equal(panel.byId['filter-bar'].hidden, false)
+    assert.ok(panel.byId['filter-bar'].innerHTML.includes('data-window="all"'))
+    assert.ok(panel.byId['filter-bar'].innerHTML.includes('data-window="24h"'))
+    assert.ok(panel.byId['filter-bar'].innerHTML.includes('data-window="3d"'))
+    assert.ok(panel.byId['filter-bar'].innerHTML.includes('data-window="7d"'))
+    assert.ok(panel.byId['filter-bar'].innerHTML.includes('data-window="30d"'))
+    assert.ok(panel.byId['filter-bar'].innerHTML.includes('待审批不受时间筛选隐藏'))
+    assert.equal(panel.byId['filter-dot'].hidden, true)
+    assert.equal(panel.byId['count-inbox'].textContent, '6')
+
+    // Helper to assert expected review titles and inbox counts for each window
+    const cases: Array<{
+      win: string
+      label: string
+      expectedReviews: string[]
+      hiddenReviews: string[]
+      expectedArchived: string[]
+      hiddenArchived: string[]
+      expectedInboxCount: string
+    }> = [
+      {
+        win: '24h',
+        label: '24h',
+        expectedReviews: ['Review 12h ago'],
+        hiddenReviews: ['Review 2d ago', 'Review 5d ago', 'Review 15d ago', 'Review 45d ago'],
+        expectedArchived: ['Archived 12h ago'],
+        hiddenArchived: ['Archived 2d ago', 'Archived 5d ago', 'Archived 15d ago', 'Archived 45d ago'],
+        expectedInboxCount: '2'
+      },
+      {
+        win: '3d',
+        label: '3天',
+        expectedReviews: ['Review 12h ago', 'Review 2d ago'],
+        hiddenReviews: ['Review 5d ago', 'Review 15d ago', 'Review 45d ago'],
+        expectedArchived: ['Archived 12h ago', 'Archived 2d ago'],
+        hiddenArchived: ['Archived 5d ago', 'Archived 15d ago', 'Archived 45d ago'],
+        expectedInboxCount: '3'
+      },
+      {
+        win: '7d',
+        label: '7天',
+        expectedReviews: ['Review 12h ago', 'Review 2d ago', 'Review 5d ago'],
+        hiddenReviews: ['Review 15d ago', 'Review 45d ago'],
+        expectedArchived: ['Archived 12h ago', 'Archived 2d ago', 'Archived 5d ago'],
+        hiddenArchived: ['Archived 15d ago', 'Archived 45d ago'],
+        expectedInboxCount: '4'
+      },
+      {
+        win: '30d',
+        label: '30天',
+        expectedReviews: ['Review 12h ago', 'Review 2d ago', 'Review 5d ago', 'Review 15d ago'],
+        hiddenReviews: ['Review 45d ago'],
+        expectedArchived: ['Archived 12h ago', 'Archived 2d ago', 'Archived 5d ago', 'Archived 15d ago'],
+        hiddenArchived: ['Archived 45d ago'],
+        expectedInboxCount: '5'
+      },
+      {
+        win: 'all',
+        label: '全部',
+        expectedReviews: ['Review 12h ago', 'Review 2d ago', 'Review 5d ago', 'Review 15d ago', 'Review 45d ago'],
+        hiddenReviews: [],
+        expectedArchived: ['Archived 12h ago', 'Archived 2d ago', 'Archived 5d ago', 'Archived 15d ago', 'Archived 45d ago'],
+        hiddenArchived: [],
+        expectedInboxCount: '6'
+      }
+    ]
+
+    for (const c of cases) {
+      // Inbox tab
+      panel.tabButtons[0].dispatch('click')
+      panel.clickAction({ 'data-action': 'time-filter', 'data-window': c.win })
+
+      // Funnel indicator active iff non-'all'
+      assert.equal(panel.byId['filter-dot'].hidden, c.win === 'all')
+      assert.equal(panel.byId['count-inbox'].textContent, c.expectedInboxCount)
+
+      // 45-day-old approval MUST ALWAYS be visible!
+      assert.ok(panel.byId.content.innerHTML.includes('Ancient stalled approval (45d)'))
+
+      for (const title of c.expectedReviews) {
+        assert.ok(panel.byId.content.innerHTML.includes(title), `${c.win} should include ${title}`)
+      }
+      for (const title of c.hiddenReviews) {
+        assert.equal(panel.byId.content.innerHTML.includes(title), false, `${c.win} should hide ${title}`)
+      }
+      if (c.win !== 'all') {
+        assert.ok(panel.byId.content.innerHTML.includes(`已按 ${c.label} 筛选`))
+      }
+
+      // Archived tab
+      panel.tabButtons[2].dispatch('click')
+      for (const title of c.expectedArchived) {
+        assert.ok(panel.byId.content.innerHTML.includes(title), `${c.win} archived should include ${title}`)
+      }
+      for (const title of c.hiddenArchived) {
+        assert.equal(
+          panel.byId.content.innerHTML.includes(title),
+          false,
+          `${c.win} archived should hide ${title}`
+        )
+      }
+    }
+
+    // Verify each selection dispatched triage.setTimeWindow persistence request
+    const savedWindows = panel.requests
+      .filter((r) => r.name === 'triage.setTimeWindow')
+      .map((r) => (r.payload as { window: string }).window)
+    assert.deepEqual(savedWindows, ['24h', '3d', '7d', '30d', 'all'])
+
+    // Verify Archived fallback to updatedAt when archivedAt is absent/non-finite
+    const fallbackSnap = makeSnapshot({
+      generatedAt: now,
+      archived: [
+        {
+          id: 'session:a-fallback-recent',
+          kind: 'review',
+          title: 'Archived fallback 6h',
+          sourceName: 'Release Bot',
+          workspaceKey: 'bot:local:b2',
+          archivedAt: Number.NaN,
+          updatedAt: now - 6 * HOUR
+        } as unknown as TriageSnapshot['archived'][number],
+        {
+          id: 'session:a-fallback-old',
+          kind: 'review',
+          title: 'Archived fallback 10d',
+          sourceName: 'Release Bot',
+          workspaceKey: 'bot:local:b2',
+          archivedAt: Number.NaN,
+          updatedAt: now - 10 * DAY
+        } as unknown as TriageSnapshot['archived'][number]
+      ]
+    })
+    panel.pushSnapshot(fallbackSnap)
+    panel.tabButtons[2].dispatch('click')
+    panel.clickAction({ 'data-action': 'time-filter', 'data-window': '24h' })
+    assert.ok(panel.byId.content.innerHTML.includes('Archived fallback 6h'))
+    assert.equal(panel.byId.content.innerHTML.includes('Archived fallback 10d'), false)
+  })
+
+  test('v1.2.0: filtered empty states (with and without approvals, and on Archived tab) offer one-click reset back to All', async () => {
+    const now = Date.now()
+    const DAY = 24 * 3600_000
+
+    // 1. No approvals, only an older 10d review -> selecting 24h shows full empty state + reset button
+    const reviewsOnlySnap = makeSnapshot({
+      generatedAt: now,
+      counts: { approvals: 0, reviews: 1, unreadReviews: 1, running: 0, archived: 1 },
+      approvals: [],
+      reviews: [
+        {
+          id: 'session:old-1',
+          sessionId: 'old-1',
+          kind: 'chat',
+          title: 'Legacy migration report',
+          sourceName: 'Release Bot',
+          sourceKind: 'bot',
+          workspaceKey: 'bot:local:b2',
+          summary: 'Migration completed cleanly.',
+          signature: 'sig-old-1',
+          updatedAt: now - 10 * DAY,
+          seen: false,
+          canReply: true
+        }
+      ],
+      running: [],
+      archived: [
+        {
+          id: 'session:arch-old',
+          kind: 'review',
+          title: 'Old archived report',
+          sourceName: 'Release Bot',
+          workspaceKey: 'bot:local:b2',
+          archivedAt: now - 10 * DAY
+        }
+      ]
+    })
+
+    const panel = bootPanel(reviewsOnlySnap)
+    await new Promise((r) => setTimeout(r, 20))
+
+    panel.clickAction({ 'data-action': 'time-filter', 'data-window': '24h' })
+    assert.equal(panel.byId['count-inbox'].textContent, '0')
+    assert.ok(panel.byId.content.innerHTML.includes('近 24h 暂无待验收'))
+    assert.ok(panel.byId.content.innerHTML.includes('data-action="reset-time-filter"'))
+    assert.ok(panel.byId.content.innerHTML.includes('切回全部'))
+
+    // Pressing j/k/1/e/r/Enter when 0 visible entries must NOT throw or send any action
+    panel.pressKey('j')
+    panel.pressKey('k')
+    panel.pressKey('1')
+    panel.pressKey('e')
+    panel.pressKey('r')
+    panel.pressKey('Enter')
+    assert.equal(panel.requests.filter((r) => r.name === 'triage.complete').length, 0)
+    assert.equal(panel.requests.filter((r) => r.name === 'triage.open').length, 0)
+
+    // One-click reset back to All restores the older review
+    panel.clickAction({ 'data-action': 'reset-time-filter' })
+    assert.equal(panel.byId['count-inbox'].textContent, '1')
+    assert.equal(panel.byId['filter-dot'].hidden, true)
+    assert.ok(panel.byId.content.innerHTML.includes('Legacy migration report'))
+
+    // 2. Archived tab empty state under 24h -> one-click reset restores older archived record
+    panel.tabButtons[2].dispatch('click')
+    panel.clickAction({ 'data-action': 'time-filter', 'data-window': '24h' })
+    assert.ok(panel.byId.content.innerHTML.includes('近 24h 暂无归档记录'))
+    assert.ok(panel.byId.content.innerHTML.includes('data-action="reset-time-filter"'))
+    panel.clickAction({ 'data-action': 'reset-time-filter' })
+    assert.ok(panel.byId.content.innerHTML.includes('Old archived report'))
+
+    // 3. With an approval present AND only an older review -> approval stays visible, To Review shows inline filtered-empty + reset button
+    const mixedSnap = makeSnapshot({
+      generatedAt: now,
+      counts: { approvals: 1, reviews: 1, unreadReviews: 1, running: 0, archived: 0 },
+      reviews: reviewsOnlySnap.reviews,
+      running: [],
+      archived: []
+    })
+    panel.tabButtons[0].dispatch('click')
+    panel.pushSnapshot(mixedSnap)
+    panel.clickAction({ 'data-action': 'time-filter', 'data-window': '24h' })
+    assert.equal(panel.byId['count-inbox'].textContent, '1')
+    assert.ok(panel.byId.content.innerHTML.includes('Promote v2.4.0 to staging'))
+    assert.ok(panel.byId.content.innerHTML.includes('filtered-empty'))
+    assert.ok(panel.byId.content.innerHTML.includes('data-action="reset-time-filter"'))
+    panel.clickAction({ 'data-action': 'reset-time-filter' })
+    assert.equal(panel.byId['count-inbox'].textContent, '2')
+    assert.ok(panel.byId.content.innerHTML.includes('Legacy migration report'))
+  })
+
+  test('v1.2.0: time filter persists across snapshot refreshes and panel reopen via settings and snapshot defaultTimeWindow', async () => {
+    const now = Date.now()
+    const DAY = 24 * 3600_000
+    const makeMultiAgeSnap = (defaultTimeWindow?: 'all' | '24h' | '3d' | '7d' | '30d') =>
+      makeSnapshot({
+        generatedAt: now,
+        ...(defaultTimeWindow ? { defaultTimeWindow } : {}),
+        counts: { approvals: 0, reviews: 2, unreadReviews: 2, running: 0, archived: 0 },
+        approvals: [],
+        reviews: [
+          {
+            id: 'session:r-fresh',
+            sessionId: 'r-fresh',
+            kind: 'chat',
+            title: 'Fresh 2d review',
+            sourceName: 'Release Bot',
+            sourceKind: 'bot',
+            workspaceKey: 'bot:local:b2',
+            summary: 'Fresh.',
+            signature: 'sig-f',
+            updatedAt: now - 2 * DAY,
+            seen: false,
+            canReply: true
+          },
+          {
+            id: 'session:r-stale',
+            sessionId: 'r-stale',
+            kind: 'chat',
+            title: 'Stale 12d review',
+            sourceName: 'Release Bot',
+            sourceKind: 'bot',
+            workspaceKey: 'bot:local:b2',
+            summary: 'Stale.',
+            signature: 'sig-s',
+            updatedAt: now - 12 * DAY,
+            seen: false,
+            canReply: true
+          }
+        ],
+        running: [],
+        archived: []
+      })
+
+    // 1. Reopen with persisted defaultTimeWindow='7d' in settings -> automatically filters on load!
+    const panel1 = bootPanel(makeMultiAgeSnap('all'), {
+      settingsValues: { defaultTimeWindow: '7d' }
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(panel1.byId['filter-dot'].hidden, false)
+    assert.equal(panel1.byId['count-inbox'].textContent, '1')
+    assert.ok(panel1.byId.content.innerHTML.includes('Fresh 2d review'))
+    assert.equal(panel1.byId.content.innerHTML.includes('Stale 12d review'), false)
+
+    // Subsequent snapshot push MUST preserve '7d' even if snapshot omits/has older defaultTimeWindow
+    panel1.pushSnapshot(makeMultiAgeSnap('all'))
+    assert.equal(panel1.byId['count-inbox'].textContent, '1')
+    assert.equal(panel1.byId.content.innerHTML.includes('Stale 12d review'), false)
+
+    // External settings change updates panel live
+    panel1.emitSettingChange('defaultTimeWindow', '30d')
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(panel1.byId['count-inbox'].textContent, '2')
+    assert.ok(panel1.byId.content.innerHTML.includes('Stale 12d review'))
+
+    // 2. Fallback to snapshot.defaultTimeWindow='3d' when settings does not return a valid time window
+    const panel2 = bootPanel(makeMultiAgeSnap('3d'))
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(panel2.byId['filter-dot'].hidden, false)
+    assert.equal(panel2.byId['count-inbox'].textContent, '1')
+    assert.ok(panel2.byId.content.innerHTML.includes('Fresh 2d review'))
+    assert.equal(panel2.byId.content.innerHTML.includes('Stale 12d review'), false)
+  })
+
+  test('v1.2.0: keyboard shortcuts j/k and 1-9/e stay strictly bound to visible filtered list with zero out-of-bounds or hidden-card actions', async () => {
+    const now = Date.now()
+    const HOUR = 3600_000
+    const DAY = 24 * HOUR
+
+    const snap = makeSnapshot({
+      generatedAt: now,
+      counts: { approvals: 1, reviews: 3, unreadReviews: 3, running: 0, archived: 0 },
+      approvals: [
+        {
+          ...makeSnapshot().approvals[0],
+          waitingSince: now - 40 * DAY
+        }
+      ],
+      reviews: [
+        {
+          id: 'session:r-visible',
+          sessionId: 'r-visible',
+          kind: 'chat',
+          title: 'Visible 6h review',
+          sourceName: 'Release Bot',
+          sourceKind: 'bot',
+          workspaceKey: 'bot:local:b2',
+          summary: 'In 24h window.',
+          signature: 'sig-vis',
+          updatedAt: now - 6 * HOUR,
+          seen: false,
+          canReply: true
+        },
+        {
+          id: 'session:r-hidden-5d',
+          sessionId: 'r-hidden-5d',
+          kind: 'chat',
+          title: 'Hidden 5d review',
+          sourceName: 'Release Bot',
+          sourceKind: 'bot',
+          workspaceKey: 'bot:local:b2',
+          summary: 'Outside 24h.',
+          signature: 'sig-hid-5d',
+          updatedAt: now - 5 * DAY,
+          seen: false,
+          canReply: true
+        },
+        {
+          id: 'session:r-hidden-20d',
+          sessionId: 'r-hidden-20d',
+          kind: 'chat',
+          title: 'Hidden 20d review',
+          sourceName: 'Release Bot',
+          sourceKind: 'bot',
+          workspaceKey: 'bot:local:b2',
+          summary: 'Outside 24h.',
+          signature: 'sig-hid-20d',
+          updatedAt: now - 20 * DAY,
+          seen: false,
+          canReply: true
+        }
+      ],
+      running: [],
+      archived: []
+    })
+
+    const panel = bootPanel(snap)
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Open composer on 5d review, then switch time window to 24h -> hidden review's composer MUST close and refuse send!
+    const hiddenVKey = 'review:session:r-hidden-5d:sig-hid-5d'
+    panel.clickAction({ 'data-action': 'toggle-composer', 'data-vkey': hiddenVKey, 'data-id': 'session:r-hidden-5d' })
+    panel.typeInComposer(hiddenVKey, 'Reply to hidden review')
+    assert.ok(panel.byId.content.innerHTML.includes('data-composer-wrap'))
+
+    panel.clickAction({ 'data-action': 'time-filter', 'data-window': '24h' })
+    assert.equal(panel.byId.content.innerHTML.includes('data-composer-wrap'), false)
+    panel.clickAction({
+      'data-action': 'send-composer',
+      'data-vkey': hiddenVKey,
+      'data-id': 'session:r-hidden-5d',
+      'data-kind': 'review'
+    })
+    assert.equal(panel.requests.filter((r) => r.name === 'triage.reply').length, 0)
+
+    // Visible entries are now strictly [approval (40d), r-visible (6h)]
+    // Move down once with 'j' -> lands on r-visible -> press 'e' -> completes r-visible (never hidden reviews)
+    panel.pressKey('j')
+    panel.pressKey('e')
+    await new Promise((r) => setTimeout(r, 10))
+    const completes = panel.requests.filter((r) => r.name === 'triage.complete')
+    assert.equal(completes.length, 1)
+    assert.deepEqual(JSON.parse(JSON.stringify(completes[0]?.payload)), { id: 'session:r-visible' })
+
+    // Move down again with 'j' -> wraps back to approval (index 0), skipping all hidden reviews!
+    panel.pressKey('j')
+    // Press '1' on approval -> approves the 40d-old approval cleanly
+    panel.pressKey('1')
+    await new Promise((r) => setTimeout(r, 10))
+    const approvals = panel.requests.filter((r) => r.name === 'triage.approve')
+    assert.equal(approvals.length, 1)
+    assert.equal((approvals[0]?.payload as { id: string }).id, 'bot-item:u-1')
+
+    // Move up with 'k' -> wraps cleanly to r-visible (index 1) without out-of-bounds
+    panel.pressKey('k')
+    panel.pressKey('Enter')
+    const opens = panel.requests.filter((r) => r.name === 'triage.open')
+    assert.equal(opens.length, 1)
+    assert.deepEqual(JSON.parse(JSON.stringify(opens[0]?.payload)), {
+      id: 'session:r-visible',
+      kind: 'review'
     })
   })
 })

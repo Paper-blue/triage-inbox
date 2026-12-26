@@ -1991,4 +1991,45 @@ if (args[0] === 'agent' && args[1] === 'read') {
     assert.equal(emptyToQ.sentReplies.length, 0)
     await w2.deactivate()
   })
+
+  test('v1.2.0: triage.setTimeWindow persists valid windows to settings, coerces invalid values to all, and propagates to snapshots', async () => {
+    const host = mockHost({
+      settings: { defaultTimeWindow: '3d' },
+      results: {
+        'workspace.list': { workspaces: [], truncated: false },
+        'workspace.readContext': null,
+        'statusBar.update': { ok: true }
+      }
+    })
+    const fake = makeFakeCli()
+    const w = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          createWorkerRuntime(orca, { cli: fake.cli, now: () => NOW, enablePolling: false })
+        }
+      },
+      { host }
+    )
+
+    const initialSnap = await w.request('triage.snapshot', { force: true })
+    assert.equal(initialSnap.defaultTimeWindow, '3d')
+
+    const saved7d = await w.request('triage.setTimeWindow', { window: '7d' })
+    assert.deepEqual(saved7d, { ok: true, window: '7d' })
+    const cachedSnap = await w.request('triage.snapshot', {})
+    assert.equal(cachedSnap.defaultTimeWindow, '7d')
+
+    const forcedSnap = await w.request('triage.snapshot', { force: true })
+    assert.equal(forcedSnap.defaultTimeWindow, '7d')
+
+    // Invalid window value MUST coerce safely to 'all'
+    const invalidRes = await w.request('triage.setTimeWindow', {
+      window: '999d' as unknown as 'all'
+    })
+    assert.deepEqual(invalidRes, { ok: true, window: 'all' })
+    const afterInvalid = await w.request('triage.snapshot', { force: true })
+    assert.equal(afterInvalid.defaultTimeWindow, 'all')
+
+    await w.deactivate()
+  })
 })

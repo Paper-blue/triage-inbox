@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "triage-inbox",
   "name": "Triage",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Keyboard-first approval and review inbox for your local Orca instance: aggregates Bot Needs-you decisions, real-titled review threads, and collapsed running tasks via the local Orca CLI with live state verification and zero third-party telemetry.",
   "license": "MIT",
   "repository": "https://github.com/Paper-blue/triage-inbox",
@@ -74,6 +74,15 @@
         "default": "all",
         "enum": ["all", "focused"],
         "enumLabels": ["All Bots & Workspaces", "Focused Workspace Only"]
+      },
+      {
+        "key": "defaultTimeWindow",
+        "title": "Default Time Range Filter",
+        "description": "Filter To Review and Archived items by recency on startup (Needs-you approvals are never hidden).",
+        "type": "string",
+        "default": "all",
+        "enum": ["all", "24h", "3d", "7d", "30d"],
+        "enumLabels": ["All Time", "Last 24h", "Last 3 Days", "Last 7 Days", "Last 30 Days"]
       },
       {
         "key": "seedRecentHours",

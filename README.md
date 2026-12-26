@@ -10,6 +10,7 @@ A keyboard-first approval and follow-up inbox plugin for [Orca](https://github.c
 - **Safety-First Strict Binding & Live Re-Verification**: Every Bot approval request requires `{ id, itemUid/itemNumber, botName, expectedEventId, expectedVersion }` plus exact option indices and labels (including per-question `{ questionIndex, selectedChoiceIndices, selectedChoiceLabels }` for multi-select and multi-question items) and is re-verified live against `orca bot item show` (`status`, `uid`, `number`, `owner`, `chat.id`, `version`, `lastEventId`, `multi`, and every option index/label) before dispatching, backed by a synchronous `beforeSpawn` semaphore guard.
 - **Active-Worker Aware Classification**: Tracks active background workers (`orca bot item list --status=needs_you,in_progress` dispatch links and `orca bot work list`) so idle coordinator chats with running child workers stay in **Running** with a concise worker summary instead of prematurely appearing in **To Review** — and naturally surface in **To Review** once all child workers settle.
 - **Real-Titled To Review Stream**: Resolves real conversation titles via `orca bot chats` (never collapsing multiple threads into bare Bot names), strips Markdown / mail envelope / long-path noise into a clean 2-line summary, decouples *Seen* from *Done*, supports on-demand version-checked full reply reading, inline follow-up replies, and one-click `✓ Done` with a 5-second Undo toast and Archived recovery.
+- **Persistent Time Range Filter**: Expand the filter panel to scope **To Review** (`updatedAt`) and **Archived** (`archivedAt`/`updatedAt`) items to `All` / `24h` / `3d` / `7d` / `30d` (persisted via `defaultTimeWindow`). **Needs-you approvals are never hidden** by time filtering so stalled decisions are never missed; empty filtered views offer a one-click reset back to All.
 - **Unobtrusive Running Bar**: Collapses active background tasks into a minimal bottom bar on the Inbox view (or inspect them in the dedicated Running tab).
 - **Dark & Light Native Themes**: Automatically follows Orca's theme tokens (`--orca-*`) with optional manual dark/light pinning in settings.
 
@@ -42,7 +43,7 @@ Triage runs locally as an Orca `trusted-worker` plugin with zero third-party tel
 | Capability | Purpose |
 | --- | --- |
 | `storage:own` | Persist seen/archived/snoozed state and bounded summary cache strictly `< 220 KiB` per key (`< 800 KiB` RPC, surfacing `truncatedCount` if trimmed) |
-| `settings:own` | Read and update Triage settings (scope, import window, notifications, theme mode) |
+| `settings:own` | Read and update Triage settings (scope, time range filter, import window, notifications, theme mode) |
 | `agent:read` | Listen to `agent.status.changed` events to refresh the inbox |
 | `workspace:read` | Read workspace metadata and focused workspace context for scoping |
 | `workspace:write` | Jump to workspaces and focus terminals when clicking **Open / 聚焦终端** |
@@ -56,7 +57,7 @@ Triage runs locally as an Orca `trusted-worker` plugin with zero third-party tel
 
 - **待审批置顶 + 原生多选/多题直交与实时核验**：聚合本机 Orca 全部 Bot 的 `needs_you` 决策与阻塞对话（自动过滤远端配对 Bot，避免同名串台）；支持单选一键直交、单题多选复选框勾选提交与多题逐题选择统一提交；审批请求强制绑定完整版本与每题选项索引/文案，发送前实时调用 `orca bot item show` 核对并受信号量槽内 `beforeSpawn` 保护；降级/刷新态同时禁用按钮与快捷键。
 - **活跃 Worker 感知**：自动识别仍在执行子 Worker 的主控对话，将其留在「进行中」并展示运行中 Worker 摘要，绝不提前误标为「待验收」；所有 Worker 结束后自然浮出待验收。
-- **待验收真实标题**：自动关联真实对话标题，清理 Markdown/路径噪音，区分「已看」与「完成」，支持按需版本校验展开全文、内联续聊与 5 秒撤销归档。
+- **待验收真实标题与时间范围筛选**：自动关联真实对话标题，清理 Markdown/路径噪音，区分「已看」与「完成」，支持按需版本校验展开全文、内联续聊与 5 秒撤销归档；筛选栏内置 `全部 / 24h / 3天 / 7天 / 30天` 时间胶囊（持久化记忆选择），仅收拢「待验收」与「已归档」，**「待审批」始终完整保留、永不被隐藏**，空态支持一键切回全部。
 - **最小权限与纯本地运行**：不申请 `terminal:send`（绝不向终端自动输入），无任何第三方遥测；仅读取本机 Orca 实例并在用户显式操作时单次发送，连接中断或结果未知绝不自动重发。
 
 ## Development & Testing

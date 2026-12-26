@@ -3,6 +3,17 @@
   'use strict'
 
   const MAX_DETAIL_CACHE = 50
+  const TIME_WINDOWS = [
+    { key: 'all', label: '全部', ms: null },
+    { key: '24h', label: '24h', ms: 24 * 60 * 60 * 1000 },
+    { key: '3d', label: '3天', ms: 3 * 24 * 60 * 60 * 1000 },
+    { key: '7d', label: '7天', ms: 7 * 24 * 60 * 60 * 1000 },
+    { key: '30d', label: '30天', ms: 30 * 24 * 60 * 60 * 1000 }
+  ]
+  const TIME_WINDOW_MAP = Object.create(null)
+  for (const tw of TIME_WINDOWS) {
+    TIME_WINDOW_MAP[tw.key] = tw
+  }
 
   const state = {
     snapshot: null,
@@ -11,6 +22,9 @@
     error: null,
     tab: 'inbox', // 'inbox' | 'running' | 'archived'
     workspaceFilter: 'all', // 'all' | 'focused' | workspaceKey
+    timeWindow: 'all', // 'all' | '24h' | '3d' | '7d' | '30d'
+    timeWindowUserChanged: false,
+    timeWindowFromSettings: false,
     showFilterBar: false,
     showShortcuts: false,
     runningDrawerOpen: false,
@@ -144,6 +158,76 @@
     return state.workspaceFilter
   }
 
+  function parseTimeWindow(val) {
+    return typeof val === 'string' && Object.prototype.hasOwnProperty.call(TIME_WINDOW_MAP, val)
+      ? val
+      : null
+  }
+
+  function getTimeWindowMeta(key) {
+    return TIME_WINDOW_MAP[key] || TIME_WINDOW_MAP.all
+  }
+
+  function getItemTimestampForTimeWindow(item, kind) {
+    if (!item || typeof item !== 'object') return null
+    if (kind === 'archived') {
+      if (typeof item.archivedAt === 'number' && Number.isFinite(item.archivedAt)) {
+        return item.archivedAt
+      }
+      if (typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt)) {
+        return item.updatedAt
+      }
+      return null
+    }
+    if (typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt)) {
+      return item.updatedAt
+    }
+    return null
+  }
+
+  function filterByTimeWindow(list, kind) {
+    if (!Array.isArray(list)) return []
+    // Approvals and Running are NEVER hidden by the time window filter.
+    if (kind !== 'review' && kind !== 'archived') return list
+    const meta = getTimeWindowMeta(state.timeWindow)
+    if (!meta || meta.ms === null) return list
+    const cutoff = Date.now() - meta.ms
+    return list.filter((item) => {
+      const ts = getItemTimestampForTimeWindow(item, kind)
+      return ts !== null && ts >= cutoff
+    })
+  }
+
+  function pruneHiddenActiveOverlays() {
+    if (!state.openComposerKey && !state.openSnoozeKey) return
+    const visibleKeys = new Set(getVisibleEntries().map((e) => e.vKey))
+    if (state.openComposerKey && !visibleKeys.has(state.openComposerKey)) {
+      state.openComposerKey = null
+    }
+    if (state.openSnoozeKey && !visibleKeys.has(state.openSnoozeKey)) {
+      state.openSnoozeKey = null
+    }
+  }
+
+  function setTimeWindow(nextWindow, options) {
+    const valid = parseTimeWindow(nextWindow) || 'all'
+    const persist = !options || options.persist !== false
+    const fromUser = !options || options.fromUser !== false
+    if (fromUser) state.timeWindowUserChanged = true
+    if (state.timeWindow === valid) return
+    state.timeWindow = valid
+    pruneHiddenActiveOverlays()
+    ensureValidSelection()
+    render()
+    if (persist && typeof window.orca !== 'undefined' && window.orca?.plugin?.request) {
+      void Promise.resolve(
+        window.orca.plugin.request('triage.setTimeWindow', { window: valid })
+      ).catch(() => {
+        // Non-fatal preference persistence failure
+      })
+    }
+  }
+
   function filterByScope(list) {
     if (!Array.isArray(list)) return []
     const key = getActiveWorkspaceKey()
@@ -159,7 +243,7 @@
         item,
         vKey: makeCompositeKey('approval', item)
       }))
-      const reviews = filterByScope(state.snapshot.reviews).map((item) => ({
+      const reviews = filterByTimeWindow(filterByScope(state.snapshot.reviews), 'review').map((item) => ({
         kind: 'review',
         item,
         vKey: makeCompositeKey('review', item)
@@ -173,7 +257,7 @@
         vKey: makeCompositeKey('running', item)
       }))
     }
-    return filterByScope(state.snapshot.archived).map((item) => ({
+    return filterByTimeWindow(filterByScope(state.snapshot.archived), 'archived').map((item) => ({
       kind: 'archived',
       item,
       vKey: makeCompositeKey('archived', item)
@@ -549,6 +633,13 @@
       state.workspaceFilter = 'focused'
     }
     state.scopeInitialized = true
+    if (!state.timeWindowUserChanged && !state.timeWindowFromSettings) {
+      const snapWindow = parseTimeWindow(snapshot?.defaultTimeWindow)
+      if (snapWindow) {
+        state.timeWindow = snapWindow
+      }
+    }
+    pruneHiddenActiveOverlays()
     ensureValidSelection()
     render()
     if (activeItemUpdated) {
@@ -713,7 +804,7 @@
       return
     }
 
-    const review = filterByScope(state.snapshot?.reviews).find(
+    const review = filterByTimeWindow(filterByScope(state.snapshot?.reviews), 'review').find(
       (r) => r.id === id && makeCompositeKey('review', r) === vKey
     )
     if (!review) {
@@ -735,10 +826,22 @@
   /* ── Render Helpers ───────────────────────────────────── */
   function renderTopbar() {
     const snap = state.snapshot
-    const inboxCount = snap
-      ? safeCount(snap.counts?.approvals) + safeCount(snap.counts?.reviews)
-      : 0
-    const runningCount = snap ? safeCount(snap.counts?.running) : 0
+    const hasScopeFilter = state.workspaceFilter !== 'all'
+    const hasTimeFilter = state.timeWindow !== 'all'
+    let inboxCount = 0
+    let runningCount = 0
+    if (snap) {
+      if (hasScopeFilter || hasTimeFilter) {
+        const visibleApprovals = filterByScope(snap.approvals)
+        const visibleReviews = filterByTimeWindow(filterByScope(snap.reviews), 'review')
+        inboxCount = safeCount(visibleApprovals.length) + safeCount(visibleReviews.length)
+      } else {
+        inboxCount = safeCount(snap.counts?.approvals) + safeCount(snap.counts?.reviews)
+      }
+      runningCount = hasScopeFilter
+        ? safeCount(filterByScope(snap.running).length)
+        : safeCount(snap.counts?.running)
+    }
     dom.countInbox.textContent = String(inboxCount)
     dom.countRunning.textContent = String(runningCount)
 
@@ -748,7 +851,7 @@
       btn.setAttribute('aria-selected', String(active))
     }
 
-    const hasFilter = state.workspaceFilter !== 'all'
+    const hasFilter = hasScopeFilter || hasTimeFilter
     dom.filterDot.hidden = !hasFilter
     dom.filterBtn.classList.toggle('is-active', state.showFilterBar || hasFilter)
     dom.filterBtn.setAttribute('aria-expanded', String(state.showFilterBar))
@@ -764,7 +867,16 @@
       return
     }
     dom.filterBar.hidden = false
-    const totalPending = safeCount(snap.counts?.approvals) + safeCount(snap.counts?.reviews)
+    const hasTimeFilter = state.timeWindow !== 'all'
+    const allApprovals = Array.isArray(snap.approvals) ? snap.approvals : []
+    const timeFilteredReviews = hasTimeFilter
+      ? filterByTimeWindow(snap.reviews, 'review')
+      : Array.isArray(snap.reviews)
+        ? snap.reviews
+        : []
+    const totalPending = hasTimeFilter
+      ? safeCount(allApprovals.length) + safeCount(timeFilteredReviews.length)
+      : safeCount(snap.counts?.approvals) + safeCount(snap.counts?.reviews)
     const chips = [
       {
         key: 'all',
@@ -776,7 +888,15 @@
       chips.push({ key: 'focused', label: '当前工作区', count: null })
     }
     for (const ws of Array.isArray(snap.workspaces) ? snap.workspaces : []) {
-      const count = safeCount(ws.pendingCount) || safeCount(ws.runningCount) || null
+      let count
+      if (hasTimeFilter) {
+        const wsPending =
+          allApprovals.filter((a) => a && a.workspaceKey === ws.key).length +
+          timeFilteredReviews.filter((r) => r && r.workspaceKey === ws.key).length
+        count = safeCount(wsPending) || safeCount(ws.runningCount) || null
+      } else {
+        count = safeCount(ws.pendingCount) || safeCount(ws.runningCount) || null
+      }
       chips.push({
         key: ws.key,
         label: ws.label,
@@ -784,7 +904,7 @@
       })
     }
 
-    dom.filterBar.innerHTML = chips
+    const scopeChipsHtml = chips
       .map((c) => {
         const active = state.workspaceFilter === c.key
         const countNum = safeNonNegInt(c.count)
@@ -797,6 +917,30 @@
         )
       })
       .join('')
+
+    const timeChipsHtml = TIME_WINDOWS.map((tw) => {
+      const active = state.timeWindow === tw.key
+      return (
+        `<button type="button" class="filter-chip${active ? ' is-active' : ''}" ` +
+        `data-action="time-filter" data-window="${escapeHtml(tw.key)}" ` +
+        `aria-pressed="${String(active)}">` +
+        `<span>${escapeHtml(tw.label)}</span>` +
+        `</button>`
+      )
+    }).join('')
+
+    dom.filterBar.innerHTML =
+      `<div class="filter-row" role="group" aria-label="来源筛选">` +
+      `<span class="filter-row-label">来源</span>` +
+      `<div class="filter-chips">${scopeChipsHtml}</div>` +
+      `</div>` +
+      `<div class="filter-row is-time" role="group" aria-label="时间范围筛选">` +
+      `<div class="filter-time-main">` +
+      `<span class="filter-row-label">时间</span>` +
+      `<div class="filter-chips">${timeChipsHtml}</div>` +
+      `</div>` +
+      `<span class="filter-hint">待审批不受时间筛选隐藏</span>` +
+      `</div>`
   }
 
   function renderComposer(vKey, id, cardKind, placeholder) {
@@ -1221,7 +1365,7 @@
       `
   }
 
-  function renderEmpty(title, desc) {
+  function renderEmpty(title, desc, actionHtml) {
     return `
       <div class="empty">
         <div class="empty-icon" aria-hidden="true">
@@ -1231,6 +1375,7 @@
         </div>
         <p class="empty-title">${escapeHtml(title)}</p>
         <p class="empty-desc">${escapeHtml(desc)}</p>
+        ${actionHtml ? `<div class="empty-action">${actionHtml}</div>` : ''}
       </div>
     `
   }
@@ -1263,15 +1408,28 @@
       return
     }
 
+    const timeMeta = getTimeWindowMeta(state.timeWindow)
+    const isTimeFiltered = state.timeWindow !== 'all'
+
     if (state.tab === 'inbox') {
       const approvals = filterByScope(snap.approvals)
-      const reviews = filterByScope(snap.reviews)
+      const scopedReviews = filterByScope(snap.reviews)
+      const reviews = filterByTimeWindow(scopedReviews, 'review')
+      const hiddenReviewCount = safeCount(scopedReviews.length - reviews.length)
 
       if (approvals.length === 0 && reviews.length === 0) {
-        dom.content.innerHTML = renderEmpty(
-          '收件箱已清空',
-          '所有待审批与待验收都已处理完毕；新回复或新审批会自动浮出。'
-        )
+        if (isTimeFiltered && hiddenReviewCount > 0) {
+          dom.content.innerHTML = renderEmpty(
+            `近 ${timeMeta.label} 暂无待验收`,
+            `另有 ${hiddenReviewCount} 条更早的待验收记录已按时间筛选收起。`,
+            '<button type="button" class="act-btn is-outline" data-action="reset-time-filter">切回全部</button>'
+          )
+        } else {
+          dom.content.innerHTML = renderEmpty(
+            '收件箱已清空',
+            '所有待审批与待验收都已处理完毕；新回复或新审批会自动浮出。'
+          )
+        }
       } else {
         const parts = []
         if (approvals.length > 0) {
@@ -1290,12 +1448,15 @@
         if (reviews.length > 0) {
           const unread = safeCount(reviews.filter((r) => !r.seen).length)
           const total = safeCount(reviews.length)
-          const metaLabel =
+          const baseMeta =
             unread === 0
               ? `${total}`
               : unread === total
                 ? `${unread} 未看`
                 : `${unread} 未看 / ${total}`
+          const metaLabel = isTimeFiltered
+            ? `${baseMeta} · 已按 ${escapeHtml(timeMeta.label)} 筛选`
+            : baseMeta
           parts.push(`
             <section class="section" aria-label="待验收">
               <div class="section-header">
@@ -1304,6 +1465,19 @@
               </div>
               <div class="card-list">
                 ${reviews.map(renderReviewCard).join('')}
+              </div>
+            </section>
+          `)
+        } else if (isTimeFiltered && hiddenReviewCount > 0) {
+          parts.push(`
+            <section class="section" aria-label="待验收">
+              <div class="section-header">
+                <span class="section-title"><span class="section-dot is-blue"></span>待验收</span>
+                <span class="section-meta">0 · 已按 ${escapeHtml(timeMeta.label)} 筛选</span>
+              </div>
+              <div class="filtered-empty">
+                <span class="filtered-empty-text">近 ${escapeHtml(timeMeta.label)} 暂无待验收，另有 ${hiddenReviewCount} 条更早记录</span>
+                <button type="button" class="act-btn is-outline" data-action="reset-time-filter">切回全部</button>
               </div>
             </section>
           `)
@@ -1328,15 +1502,28 @@
         `
       }
     } else {
-      const archived = filterByScope(snap.archived)
+      const scopedArchived = filterByScope(snap.archived)
+      const archived = filterByTimeWindow(scopedArchived, 'archived')
+      const hiddenArchivedCount = safeCount(scopedArchived.length - archived.length)
       if (archived.length === 0) {
-        dom.content.innerHTML = renderEmpty('暂无归档记录', '点「✓ 完成」、提交审批或延后后的条目会保存在这里。')
+        if (isTimeFiltered && hiddenArchivedCount > 0) {
+          dom.content.innerHTML = renderEmpty(
+            `近 ${timeMeta.label} 暂无归档记录`,
+            `另有 ${hiddenArchivedCount} 条更早的归档记录已按时间筛选收起。`,
+            '<button type="button" class="act-btn is-outline" data-action="reset-time-filter">切回全部</button>'
+          )
+        } else {
+          dom.content.innerHTML = renderEmpty('暂无归档记录', '点「✓ 完成」、提交审批或延后后的条目会保存在这里。')
+        }
       } else {
+        const metaLabel = isTimeFiltered
+          ? `${safeCount(archived.length)} · 已按 ${escapeHtml(timeMeta.label)} 筛选`
+          : `${safeCount(archived.length)}`
         dom.content.innerHTML = `
           <section class="section" aria-label="已归档">
             <div class="section-header">
               <span class="section-title">最近归档与延后</span>
-              <span class="section-meta">${safeCount(archived.length)}</span>
+              <span class="section-meta">${metaLabel}</span>
             </div>
             <div class="card-list">
               ${archived.map(renderArchivedCard).join('')}
@@ -1389,8 +1576,18 @@
 
       if (action === 'filter') {
         state.workspaceFilter = actionEl.getAttribute('data-key') || 'all'
+        pruneHiddenActiveOverlays()
         ensureValidSelection()
         render()
+        return
+      }
+      if (action === 'time-filter') {
+        const win = actionEl.getAttribute('data-window') || 'all'
+        setTimeWindow(win, { persist: true, fromUser: true })
+        return
+      }
+      if (action === 'reset-time-filter') {
+        setTimeWindow('all', { persist: true, fromUser: true })
         return
       }
       if (action === 'toggle-running-drawer') {
@@ -1598,7 +1795,7 @@
     if (event.key === 'j' || event.key === 'ArrowDown') {
       event.preventDefault()
       const idx = keys.indexOf(state.selectedKey)
-      state.selectedKey = keys[(idx + 1) % keys.length]
+      state.selectedKey = idx < 0 ? keys[0] : keys[(idx + 1) % keys.length]
       render()
       dom.content
         .querySelector(`[data-card-key="${CSS.escape(state.selectedKey)}"]`)
@@ -1609,7 +1806,7 @@
     if (event.key === 'k' || event.key === 'ArrowUp') {
       event.preventDefault()
       const idx = keys.indexOf(state.selectedKey)
-      state.selectedKey = keys[(idx - 1 + keys.length) % keys.length]
+      state.selectedKey = idx < 0 ? keys[keys.length - 1] : keys[(idx - 1 + keys.length) % keys.length]
       render()
       dom.content
         .querySelector(`[data-card-key="${CSS.escape(state.selectedKey)}"]`)
@@ -1725,6 +1922,20 @@
     }
   }
 
+  async function syncTimeWindowSetting(forceUpdate) {
+    if (!window.orca?.settings) return
+    try {
+      const raw = await window.orca.settings.get('defaultTimeWindow')
+      const valid = parseTimeWindow(raw)
+      if (!valid) return
+      if (!forceUpdate && state.timeWindowUserChanged) return
+      state.timeWindowFromSettings = true
+      setTimeWindow(valid, { persist: false, fromUser: false })
+    } catch {
+      // Ignore
+    }
+  }
+
   async function hydrateFromCache() {
     if (!window.orca?.storage) return
     try {
@@ -1799,6 +2010,7 @@
       trackDisposable(
         window.orca.settings.onDidChange((change) => {
           if (change?.key === 'themeMode') void syncThemeSetting()
+          if (change?.key === 'defaultTimeWindow') void syncTimeWindowSetting(true)
         })
       )
     }
@@ -1812,6 +2024,7 @@
     }
 
     void syncThemeSetting()
+    void syncTimeWindowSetting(false)
     void hydrateFromCache()
     void requestSnapshot(false)
   }

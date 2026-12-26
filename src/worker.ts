@@ -1,5 +1,5 @@
 import type { Disposable, OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
-import type { ActionResult, ApproveRequest, TriageSnapshot } from './protocol'
+import type { ActionResult, ApproveRequest, TimeWindow, TriageSnapshot } from './protocol'
 import {
   bareSessionId,
   buildBotItemVersionKey,
@@ -121,6 +121,12 @@ function addBoundedSet(set: Set<string>, value: string, maxSize = MAX_NOTIFIED_S
   set.add(value)
 }
 
+const VALID_TIME_WINDOWS: ReadonlySet<string> = new Set(['all', '24h', '3d', '7d', '30d'])
+
+function normalizeTimeWindow(val: unknown): TimeWindow {
+  return typeof val === 'string' && VALID_TIME_WINDOWS.has(val) ? (val as TimeWindow) : 'all'
+}
+
 function isNonNegSafeInt(val: unknown): val is number {
   return typeof val === 'number' && Number.isSafeInteger(val) && val >= 0
 }
@@ -188,6 +194,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}):
 
   async function readSettings(): Promise<{
     defaultScope: 'all' | 'focused'
+    defaultTimeWindow: TimeWindow
     seedRecentHours: number
     notifyOnNeedsYou: boolean
   }> {
@@ -195,6 +202,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}):
       const all = await orca.settings.get()
       return {
         defaultScope: all.defaultScope === 'focused' ? 'focused' : 'all',
+        defaultTimeWindow: normalizeTimeWindow(all.defaultTimeWindow),
         seedRecentHours:
           typeof all.seedRecentHours === 'number' && Number.isFinite(all.seedRecentHours)
             ? Math.max(0, Math.min(720, all.seedRecentHours))
@@ -202,7 +210,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}):
         notifyOnNeedsYou: Boolean(all.notifyOnNeedsYou)
       }
     } catch {
-      return { defaultScope: 'all', seedRecentHours: 48, notifyOnNeedsYou: false }
+      return {
+        defaultScope: 'all',
+        defaultTimeWindow: 'all',
+        seedRecentHours: 48,
+        notifyOnNeedsYou: false
+      }
     }
   }
 
@@ -362,12 +375,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}):
           needsFollowUpRefresh = true
         }
 
+        // Re-read settings after live fetch so concurrent settings changes (e.g. triage.setTimeWindow)
+        // are never clobbered by an in-flight refresh.
+        const latestSettings = await readSettings()
+
         let finalSnapshot: TriageSnapshot
 
         if (live.allFailed && lastGoodSnapshot) {
           // Preserve last known good snapshot (including startup disk cache) — never wipe to empty
           finalSnapshot = {
             ...lastGoodSnapshot,
+            defaultTimeWindow: latestSettings.defaultTimeWindow,
             stale: true,
             warning: live.warning
           }
@@ -382,8 +400,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}):
             focusedWorkspaceId,
             focusedWorkspaceName,
             state,
-            defaultScope: settings.defaultScope,
-            seedRecentHours: settings.seedRecentHours,
+            defaultScope: latestSettings.defaultScope,
+            defaultTimeWindow: latestSettings.defaultTimeWindow,
+            seedRecentHours: latestSettings.seedRecentHours,
             now: nowFn(),
             degraded: live.degraded
           })
@@ -1487,6 +1506,27 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}):
         return { ok: true, mode }
       } catch {
         return { ok: false, mode }
+      }
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('triage.setTimeWindow', async (input) => {
+      const win = normalizeTimeWindow(input?.window)
+      try {
+        await orca.settings.set('defaultTimeWindow', win)
+        if (lastSnapshot) {
+          lastSnapshot = { ...lastSnapshot, defaultTimeWindow: win }
+        }
+        if (lastGoodSnapshot) {
+          lastGoodSnapshot = { ...lastGoodSnapshot, defaultTimeWindow: win }
+        }
+        if (inFlightRefresh) {
+          needsFollowUpRefresh = true
+        }
+        return { ok: true, window: win }
+      } catch {
+        return { ok: false, window: win }
       }
     })
   )

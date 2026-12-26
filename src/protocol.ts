@@ -1,5 +1,7 @@
 export type TriageTab = 'inbox' | 'running' | 'archived'
 
+export type TimeWindow = 'all' | '24h' | '3d' | '7d' | '30d'
+
 export type AgentKind = string
 
 export interface ExternalLink {
@@ -159,6 +161,7 @@ export interface TriageSnapshot {
   generatedAt: number
   focusedWorkspaceKey: string | null
   defaultScope: 'all' | 'focused'
+  defaultTimeWindow?: TimeWindow
   counts: TriageCounts
   workspaces: WorkspaceOption[]
   approvals: ApprovalItem[]
@@ -265,6 +268,12 @@ declare module 'orca' {
         mode: 'auto' | 'dark' | 'light'
       }
       output: { ok: boolean; mode: 'auto' | 'dark' | 'light' }
+    }
+    'triage.setTimeWindow': {
+      input: {
+        window: TimeWindow
+      }
+      output: { ok: boolean; window: TimeWindow }
     }
   }
 
