@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "triage-inbox",
   "name": "Triage",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Keyboard-first approval and review inbox for your local Orca instance: aggregates Bot Needs-you decisions, real-titled review threads, and collapsed running tasks via the local Orca CLI with live state verification and zero third-party telemetry.",
   "license": "MIT",
   "repository": "https://github.com/Paper-blue/triage-inbox",

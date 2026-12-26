@@ -21,6 +21,14 @@ export interface DecisionGroup {
   options: DecisionOption[]
 }
 
+export interface QuestionSelection {
+  questionIndex: number
+  questionText: string
+  multi: boolean
+  selectedChoiceIndices: number[]
+  selectedChoiceLabels: string[]
+}
+
 export interface ApprovalItem {
   /** Stable unique ID, e.g. `bot-item:<uid>` or `agent-blocked:<sessionId>` */
   id: string
@@ -52,9 +60,9 @@ export interface ApprovalItem {
   /** Whether full details are available on-demand via triage.readFull */
   hasFullContext?: boolean
   decisions: DecisionGroup[]
-  /** True when the item has multiple questions or multi-select choices requiring original chat */
+  /** True when the item cannot be submitted inline and must be handled in the original chat/terminal */
   requiresManualReview?: boolean
-  /** True when inline quick-reply is safely supported (chat only; never raw terminal injection) */
+  /** True when inline free-text quick-reply composer is safely supported (single-question chat only; never raw terminal injection) */
   canQuickReply?: boolean
   links: ExternalLink[]
   /** When the item started waiting on the user */
@@ -106,6 +114,8 @@ export interface RunningItem {
   terminalId?: string
   paneKey?: string
   statusText?: string
+  /** Number of active child workers currently executing under this chat/session */
+  activeWorkerCount?: number
   startedAt: number
 }
 
@@ -173,8 +183,14 @@ export interface ApproveRequest {
   expectedUpdatedAt?: number
   versionKey?: string
   questionIndex?: number
+  /** Explicitly binds whether the approval had decision questions when the user drafted a custom reply */
+  hasQuestions?: boolean
+  questionText?: string
+  multi?: boolean
   choiceIndex?: number
   choiceLabel?: string
+  /** Structured per-question selections for multi-select (`multi: true`) and multi-question (`decisions.length > 1`) approvals */
+  answers?: QuestionSelection[]
   customText?: string
 }
 

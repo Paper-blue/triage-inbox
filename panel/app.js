@@ -18,6 +18,8 @@
     selectedKey: null,
     openComposerKey: null,
     composerDrafts: Object.create(null),
+    composerContexts: Object.create(null), // vKey -> { hasQuestions, questionText?, multi?, fingerprint }
+    decisionSelections: Object.create(null), // vKey -> { [qIdx]: { questionText, multi, choices: [{ index, label }] } }
     openSnoozeKey: null,
     expandedFullKeys: new Set(),
     detailCache: new Map(), // vKey -> { loading, text, error } (bounded to MAX_DETAIL_CACHE)
@@ -219,6 +221,188 @@
     return Object.assign(payload, extra || {})
   }
 
+  function isStructuredApproval(item) {
+    if (!item || item.kind !== 'bot_item' || item.requiresManualReview) return false
+    const decisions = Array.isArray(item.decisions) ? item.decisions : []
+    return decisions.length > 1 || decisions.some((d) => Boolean(d && d.multi))
+  }
+
+  function buildApprovalDecisionContext(approval) {
+    const decisions = Array.isArray(approval?.decisions) ? approval.decisions : []
+    const normalized = decisions.map((d) => ({
+      question: String(d?.question ?? ''),
+      multi: Boolean(d?.multi)
+    }))
+    const first = normalized[0] || null
+    return {
+      hasQuestions: normalized.length > 0,
+      ...(first ? { questionText: first.question, multi: first.multi } : {}),
+      fingerprint: JSON.stringify(normalized)
+    }
+  }
+
+  function findApprovalByVKey(vKey, snapshot) {
+    const list = Array.isArray(snapshot?.approvals) ? snapshot.approvals : []
+    return list.find((a) => a?.id && makeCompositeKey('approval', a) === vKey) || null
+  }
+
+  function captureComposerContextIfApproval(vKey) {
+    if (!vKey || !vKey.startsWith('approval:')) return
+    const approval = findApprovalByVKey(vKey, state.snapshot)
+    if (!approval) return
+    if (!state.composerContexts[vKey]) {
+      state.composerContexts[vKey] = buildApprovalDecisionContext(approval)
+    }
+  }
+
+  function clearComposerStateForKey(vKey) {
+    if (state.openComposerKey === vKey) state.openComposerKey = null
+    delete state.composerDrafts[vKey]
+    delete state.composerContexts[vKey]
+  }
+
+  function getSelectedChoices(vKey, qIdx) {
+    const map = state.decisionSelections[vKey]
+    const entry = map && map[qIdx]
+    if (!entry || !Array.isArray(entry.choices)) return []
+    return entry.choices
+  }
+
+  function getSelectedIndices(vKey, qIdx) {
+    return getSelectedChoices(vKey, qIdx).map((c) => c.index)
+  }
+
+  function doesSelectionMatchApproval(selMap, approval) {
+    if (!selMap || !approval || approval.kind !== 'bot_item') return false
+    const decisions = Array.isArray(approval.decisions) ? approval.decisions : []
+    for (const qKey of Object.keys(selMap)) {
+      const qIdx = Number(qKey)
+      const rec = selMap[qKey]
+      const group = decisions[qIdx]
+      if (!rec || !group || !Array.isArray(rec.choices) || rec.choices.length === 0) return false
+      if (group.question !== rec.questionText) return false
+      if (Boolean(group.multi) !== Boolean(rec.multi)) return false
+      const opts = Array.isArray(group.options) ? group.options : []
+      for (const ch of rec.choices) {
+        if (!ch || !Number.isSafeInteger(ch.index) || ch.index < 0 || ch.index >= opts.length) {
+          return false
+        }
+        if (opts[ch.index]?.label !== ch.label) return false
+      }
+    }
+    return true
+  }
+
+  function toggleDecisionOption(vKey, item, qIdx, oIdx) {
+    if (state.tab !== 'inbox' || isSendBlocked() || state.busyIds.has(item.id)) return
+    const decisions = Array.isArray(item.decisions) ? item.decisions : []
+    const group = decisions[qIdx]
+    const opt = group && Array.isArray(group.options) ? group.options[oIdx] : null
+    if (!group || !opt) return
+
+    let map = state.decisionSelections[vKey]
+    if (!map) {
+      map = Object.create(null)
+      state.decisionSelections[vKey] = map
+    }
+
+    const qText = String(group.question ?? '')
+    const isMulti = Boolean(group.multi)
+    const prevEntry = map[qIdx]
+    const prevChoices =
+      prevEntry &&
+      prevEntry.questionText === qText &&
+      Boolean(prevEntry.multi) === isMulti &&
+      Array.isArray(prevEntry.choices)
+        ? prevEntry.choices.slice()
+        : []
+
+    if (isMulti) {
+      const pos = prevChoices.findIndex((c) => c.index === oIdx)
+      if (pos >= 0) prevChoices.splice(pos, 1)
+      else prevChoices.push({ index: oIdx, label: opt.label })
+      prevChoices.sort((a, b) => a.index - b.index)
+      if (prevChoices.length === 0) delete map[qIdx]
+      else map[qIdx] = { questionText: qText, multi: true, choices: prevChoices }
+    } else {
+      map[qIdx] = { questionText: qText, multi: false, choices: [{ index: oIdx, label: opt.label }] }
+    }
+
+    if (Object.keys(map).length === 0) {
+      delete state.decisionSelections[vKey]
+    }
+    render()
+  }
+
+  function clearDecisionSelections(vKey) {
+    if (Object.prototype.hasOwnProperty.call(state.decisionSelections, vKey)) {
+      delete state.decisionSelections[vKey]
+      render()
+    }
+  }
+
+  async function submitStructuredApproval(vKey, id) {
+    if (state.tab !== 'inbox' || isSendBlocked() || state.busyIds.has(id)) return
+    const approval = filterByScope(state.snapshot?.approvals).find(
+      (a) => a.id === id && makeCompositeKey('approval', a) === vKey
+    )
+    const selMap = state.decisionSelections[vKey]
+    if (!approval || approval.requiresManualReview || (selMap && !doesSelectionMatchApproval(selMap, approval))) {
+      delete state.decisionSelections[vKey]
+      render()
+      showToast('该事项已更新，请重新核对')
+      return
+    }
+
+    const decisions = Array.isArray(approval.decisions) ? approval.decisions : []
+    if (decisions.length === 0) return
+
+    const answers = []
+    for (let qIdx = 0; qIdx < decisions.length; qIdx += 1) {
+      const group = decisions[qIdx]
+      const opts = Array.isArray(group?.options) ? group.options : []
+      const rec = selMap && selMap[qIdx]
+      const choices = rec && Array.isArray(rec.choices) ? rec.choices : []
+      if (choices.length === 0) {
+        showToast(decisions.length > 1 ? '请先完成全部题目的选择' : '请至少勾选一个选项')
+        return
+      }
+      if (
+        rec.questionText !== group.question ||
+        Boolean(rec.multi) !== Boolean(group.multi) ||
+        (!group.multi && choices.length !== 1)
+      ) {
+        delete state.decisionSelections[vKey]
+        render()
+        showToast('该事项已更新，请重新核对')
+        return
+      }
+      const sorted = choices.slice().sort((a, b) => a.index - b.index)
+      for (const ch of sorted) {
+        if (!Number.isSafeInteger(ch.index) || ch.index < 0 || ch.index >= opts.length || opts[ch.index].label !== ch.label) {
+          delete state.decisionSelections[vKey]
+          render()
+          showToast('该事项已更新，请重新核对')
+          return
+        }
+      }
+      answers.push({
+        questionIndex: qIdx,
+        questionText: rec.questionText,
+        multi: Boolean(rec.multi),
+        selectedChoiceIndices: sorted.map((c) => c.index),
+        selectedChoiceLabels: sorted.map((c) => c.label)
+      })
+    }
+
+    const payload = buildApprovePayload(approval, { answers })
+    const res = await runAction(id, () => window.orca.plugin.request('triage.approve', payload))
+    if (res?.ok) {
+      delete state.decisionSelections[vKey]
+      render()
+    }
+  }
+
   function showToast(message, undoId) {
     if (state.toastTimer) clearTimeout(state.toastTimer)
     dom.toast.hidden = false
@@ -270,6 +454,9 @@
         const oldVKey = `${baseKey}:${prevVer}`
         const hadComposer = state.openComposerKey === oldVKey
         const hadDraft = typeof state.composerDrafts[oldVKey] === 'string' && state.composerDrafts[oldVKey].length > 0
+        const hadSelections = Boolean(
+          state.decisionSelections[oldVKey] && Object.keys(state.decisionSelections[oldVKey]).length > 0
+        )
         const hadDetail = state.expandedFullKeys.has(oldVKey)
         const hadSnooze = state.openSnoozeKey === oldVKey
         const hadSelected = state.selectedKey === oldVKey
@@ -278,27 +465,72 @@
         if (hadDraft || Object.prototype.hasOwnProperty.call(state.composerDrafts, oldVKey)) {
           delete state.composerDrafts[oldVKey]
         }
+        if (Object.prototype.hasOwnProperty.call(state.composerContexts, oldVKey)) {
+          delete state.composerContexts[oldVKey]
+        }
+        if (hadSelections || Object.prototype.hasOwnProperty.call(state.decisionSelections, oldVKey)) {
+          delete state.decisionSelections[oldVKey]
+        }
         if (hadDetail) state.expandedFullKeys.delete(oldVKey)
         if (hadSnooze) state.openSnoozeKey = null
         if (hadSelected) state.selectedKey = null
         state.detailCache.delete(oldVKey)
 
-        if (hadComposer || hadDraft || hadDetail || hadSnooze || hadSelected) {
+        if (hadComposer || hadDraft || hadSelections || hadDetail || hadSnooze || hadSelected) {
           activeItemUpdated = true
         }
       }
     }
 
-    // Also prune stale keys for items no longer present in snapshot
+    // Also prune stale keys for items no longer present in snapshot, AND verify same-vKey selections
+    // against incoming questionText, multi, and picked option labels so silent content mutations never leak!
     const validVKeys = new Set()
+    const approvalByVKey = new Map()
     for (const [baseKey, ver] of nextVersions.entries()) {
       validVKeys.add(`${baseKey}:${ver}`)
+    }
+    for (const item of Array.isArray(snapshot?.approvals) ? snapshot.approvals : []) {
+      if (item?.id) approvalByVKey.set(makeCompositeKey('approval', item), item)
     }
     if (state.openComposerKey && !validVKeys.has(state.openComposerKey)) {
       state.openComposerKey = null
     }
     if (state.openSnoozeKey && !validVKeys.has(state.openSnoozeKey)) {
       state.openSnoozeKey = null
+    }
+    const trackedComposerKeys = new Set([
+      ...Object.keys(state.composerContexts),
+      ...Object.keys(state.composerDrafts),
+      ...(state.openComposerKey ? [state.openComposerKey] : [])
+    ])
+    for (const key of trackedComposerKeys) {
+      if (!validVKeys.has(key)) {
+        clearComposerStateForKey(key)
+        continue
+      }
+      if (!key.startsWith('approval:')) continue
+      const storedCtx = state.composerContexts[key]
+      if (!storedCtx) continue
+      const nextApproval = approvalByVKey.get(key)
+      const nextCtx = nextApproval ? buildApprovalDecisionContext(nextApproval) : null
+      if (!nextCtx || nextCtx.fingerprint !== storedCtx.fingerprint) {
+        const wasActive =
+          state.openComposerKey === key ||
+          (typeof state.composerDrafts[key] === 'string' && state.composerDrafts[key].length > 0)
+        clearComposerStateForKey(key)
+        if (wasActive) activeItemUpdated = true
+      }
+    }
+    for (const key of Object.keys(state.decisionSelections)) {
+      if (!validVKeys.has(key)) {
+        delete state.decisionSelections[key]
+        continue
+      }
+      const nextApproval = approvalByVKey.get(key)
+      if (!nextApproval || !doesSelectionMatchApproval(state.decisionSelections[key], nextApproval)) {
+        delete state.decisionSelections[key]
+        activeItemUpdated = true
+      }
     }
     for (const key of Array.from(state.expandedFullKeys)) {
       if (!validVKeys.has(key)) state.expandedFullKeys.delete(key)
@@ -417,7 +649,11 @@
 
   function openComposer(vKey) {
     if (isSendBlocked()) return
-    state.openComposerKey = state.openComposerKey === vKey ? null : vKey
+    const opening = state.openComposerKey !== vKey
+    state.openComposerKey = opening ? vKey : null
+    if (opening) {
+      captureComposerContextIfApproval(vKey)
+    }
     state.openSnoozeKey = null
     render()
     if (state.openComposerKey === vKey) {
@@ -444,8 +680,7 @@
         (a) => a.id === id && makeCompositeKey('approval', a) === vKey
       )
       if (!approval) {
-        delete state.composerDrafts[vKey]
-        state.openComposerKey = null
+        clearComposerStateForKey(vKey)
         render()
         showToast('该事项已更新，请重新核对')
         return
@@ -454,14 +689,25 @@
         showToast('复杂审批或终端阻塞会话请前往「原对话」处理')
         return
       }
+      const currentCtx = buildApprovalDecisionContext(approval)
+      const capturedCtx = state.composerContexts[vKey]
+      if (!capturedCtx || capturedCtx.fingerprint !== currentCtx.fingerprint) {
+        clearComposerStateForKey(vKey)
+        render()
+        showToast('该事项已更新，请重新核对')
+        return
+      }
       const payload = buildApprovePayload(approval, {
         questionIndex: 0,
+        hasQuestions: capturedCtx.hasQuestions,
+        ...(capturedCtx.hasQuestions
+          ? { questionText: capturedCtx.questionText, multi: capturedCtx.multi }
+          : {}),
         customText: text
       })
       const res = await runAction(id, () => window.orca.plugin.request('triage.approve', payload))
       if (res?.ok) {
-        delete state.composerDrafts[vKey]
-        state.openComposerKey = null
+        clearComposerStateForKey(vKey)
         render()
       }
       return
@@ -586,51 +832,118 @@
     const sendBlocked = isSendBlocked()
     const snoozeOpen = state.openSnoozeKey === vKey
     const expanded = state.expandedFullKeys.has(vKey)
-    const isComplex = Boolean(item.requiresManualReview)
-    const canQuickReply = item.canQuickReply !== false && !isComplex
-    const optionDisabled = busy || sendBlocked || isComplex
+    const isManualOnly = Boolean(item.requiresManualReview)
+    const isStructured = isStructuredApproval(item)
+    const canQuickReply = item.canQuickReply !== false && !isManualOnly
+    const optionDisabled = busy || sendBlocked || isManualOnly
     const cachedFull = state.detailCache.get(vKey) || null
 
     let optionCounter = 0
     const decisions = Array.isArray(item.decisions) ? item.decisions : []
+    const isMultiQuestion = decisions.length > 1
     const decisionsHtml = decisions
       .map((group, qIdx) => {
         const options = Array.isArray(group.options) ? group.options : []
+        const selectedForQ = isStructured ? getSelectedIndices(vKey, qIdx) : []
+        const isCheckbox = Boolean(group.multi)
         const optionsHtml = options
           .map((opt, oIdx) => {
             optionCounter += 1
-            const keyNum = !isComplex && optionCounter <= 9 ? String(optionCounter) : ''
+            const keyNum = !isManualOnly && optionCounter <= 9 ? String(optionCounter) : ''
+            const isChecked = isStructured && selectedForQ.includes(oIdx)
+            const actionName = isStructured ? 'toggle-decision-option' : 'approve-option'
+            const indicatorHtml = isStructured
+              ? `<span class="choice-check ${isCheckbox ? 'is-checkbox' : 'is-radio'}${isChecked ? ' is-checked' : ''}" aria-hidden="true">${
+                  isCheckbox && isChecked
+                    ? '<svg viewBox="0 0 12 12" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2.4 6.2l2.3 2.3 4.8-5"/></svg>'
+                    : ''
+                }</span>`
+              : ''
             return `
               <button
                 type="button"
-                class="option-btn${opt.recommended ? ' is-recommended' : ''}"
-                data-action="approve-option"
+                class="option-btn${opt.recommended ? ' is-recommended' : ''}${isChecked ? ' is-checked' : ''}"
+                data-action="${actionName}"
                 data-vkey="${escapeHtml(vKey)}"
                 data-id="${escapeHtml(item.id)}"
                 data-qidx="${qIdx}"
                 data-oidx="${oIdx}"
                 data-choice="${escapeHtml(opt.label)}"
+                ${isStructured ? `aria-pressed="${String(isChecked)}"` : ''}
                 ${optionDisabled ? 'disabled' : ''}
               >
+                ${indicatorHtml}
                 ${keyNum ? `<span class="option-key">${keyNum}</span>` : ''}
-                <span class="option-label">${escapeHtml(opt.label)}</span>
+                <span class="option-body">
+                  <span class="option-label">${escapeHtml(opt.label)}</span>
+                  ${opt.detail ? `<span class="option-detail">${escapeHtml(opt.detail)}</span>` : ''}
+                </span>
                 ${opt.recommended ? '<span class="option-rec">推荐</span>' : ''}
               </button>
             `
           })
           .join('')
+        const questionIndexHtml = isMultiQuestion
+          ? `<span class="decision-index">${qIdx + 1}/${decisions.length}</span>`
+          : ''
         return `
           <div class="decision-block">
-            <p class="decision-question">${escapeHtml(group.question)}${group.multi ? ' <span class="meta-tag">(多选)</span>' : ''}</p>
+            <p class="decision-question">${questionIndexHtml}<span>${escapeHtml(group.question)}</span>${group.multi ? ' <span class="meta-tag">(多选)</span>' : ''}</p>
             ${optionsHtml ? `<div class="option-list">${optionsHtml}</div>` : ''}
           </div>
         `
       })
       .join('')
 
+    let structuredSubmitHtml = ''
+    if (isStructured && decisions.length > 0) {
+      if (isMultiQuestion) {
+        const answeredCount = decisions.filter((_, qIdx) => getSelectedIndices(vKey, qIdx).length > 0).length
+        const allAnswered = answeredCount === decisions.length
+        const submitDisabled = !allAnswered || busy || sendBlocked
+        structuredSubmitHtml = `
+          <div class="decision-submit-row">
+            <button
+              type="button"
+              class="send-btn decision-submit-btn"
+              data-action="submit-structured-approval"
+              data-vkey="${escapeHtml(vKey)}"
+              data-id="${escapeHtml(item.id)}"
+              ${submitDisabled ? 'disabled' : ''}
+            >提交全部 (${answeredCount}/${decisions.length})</button>
+            ${
+              answeredCount > 0
+                ? `<button type="button" class="act-btn is-quiet" data-action="clear-decision-selection" data-vkey="${escapeHtml(vKey)}" ${busy ? 'disabled' : ''}>清空</button>`
+                : ''
+            }
+          </div>
+        `
+      } else {
+        const pickedCount = getSelectedIndices(vKey, 0).length
+        const submitDisabled = pickedCount < 1 || busy || sendBlocked
+        structuredSubmitHtml = `
+          <div class="decision-submit-row">
+            <button
+              type="button"
+              class="send-btn decision-submit-btn"
+              data-action="submit-structured-approval"
+              data-vkey="${escapeHtml(vKey)}"
+              data-id="${escapeHtml(item.id)}"
+              ${submitDisabled ? 'disabled' : ''}
+            >提交已选 (${pickedCount})</button>
+            ${
+              pickedCount > 0
+                ? `<button type="button" class="act-btn is-quiet" data-action="clear-decision-selection" data-vkey="${escapeHtml(vKey)}" ${busy ? 'disabled' : ''}>清空</button>`
+                : ''
+            }
+          </div>
+        `
+      }
+    }
+
     const complexNoticeHtml =
-      isComplex && item.kind === 'bot_item'
-        ? '<div class="complex-notice">包含多题或多选决策，请点击「原对话」完整作答。</div>'
+      isManualOnly && item.kind === 'bot_item'
+        ? '<div class="complex-notice">该审批暂无法直接提交，请点击「原对话」完整作答。</div>'
         : !canQuickReply && item.kind === 'agent_blocked'
           ? '<div class="complex-notice">终端会话需手动确认，请点击「聚焦终端」处理。</div>'
           : ''
@@ -698,6 +1011,7 @@
 
         ${complexNoticeHtml}
         ${decisionsHtml}
+        ${structuredSubmitHtml}
 
         ${canQuickReply ? renderComposer(vKey, item.id, 'approval', `回复 ${item.sourceName} 的审批决策…`) : ''}
         ${snoozeHtml}
@@ -874,12 +1188,16 @@
           ${list
             .map(
               (r) => `
-                <button type="button" class="running-row" data-action="open" data-id="${escapeHtml(r.id)}" data-kind="running">
+                <button type="button" class="running-row" data-action="open" data-id="${escapeHtml(r.id)}" data-kind="running" title="${escapeHtml(r.statusText || r.title)}">
                   <span class="running-row-main">
                     <span class="status-dot is-green" aria-hidden="true"></span>
                     <span class="running-row-title">${escapeHtml(r.title)}</span>
                   </span>
-                  <span class="running-row-meta">${escapeHtml(r.sourceName)}</span>
+                  <span class="running-row-meta">${escapeHtml(
+                    r.activeWorkerCount && r.activeWorkerCount > 0
+                      ? `${r.sourceName} · ${r.activeWorkerCount} Worker`
+                      : r.sourceName
+                  )}</span>
                 </button>
               `
             )
@@ -1096,19 +1414,45 @@
         void runAction(id, () => window.orca.plugin.request('triage.restore', { id }))
         return
       }
+      if (action === 'toggle-decision-option') {
+        if (state.tab !== 'inbox' || isSendBlocked() || state.busyIds.has(id)) return
+        const approval = filterByScope(state.snapshot?.approvals).find(
+          (a) => a.id === id && makeCompositeKey('approval', a) === vKey
+        )
+        if (!approval || !isStructuredApproval(approval)) return
+        const qIdx = Number(actionEl.getAttribute('data-qidx'))
+        const oIdx = Number(actionEl.getAttribute('data-oidx'))
+        if (!Number.isSafeInteger(qIdx) || qIdx < 0 || !Number.isSafeInteger(oIdx) || oIdx < 0) return
+        state.selectedKey = vKey
+        toggleDecisionOption(vKey, approval, qIdx, oIdx)
+        return
+      }
+      if (action === 'submit-structured-approval') {
+        if (!vKey) return
+        void submitStructuredApproval(vKey, id)
+        return
+      }
+      if (action === 'clear-decision-selection') {
+        if (vKey) clearDecisionSelections(vKey)
+        return
+      }
       if (action === 'approve-option') {
         if (state.tab !== 'inbox' || isSendBlocked() || state.busyIds.has(id)) return
         const approval = filterByScope(state.snapshot?.approvals).find(
           (a) => a.id === id && makeCompositeKey('approval', a) === vKey
         )
-        if (!approval || approval.requiresManualReview || approval.canQuickReply === false) return
+        if (!approval || approval.requiresManualReview || isStructuredApproval(approval)) return
         const choiceLabel = actionEl.getAttribute('data-choice') || ''
         const qIdx = Number(actionEl.getAttribute('data-qidx'))
         const oIdx = Number(actionEl.getAttribute('data-oidx'))
         if (!Number.isSafeInteger(qIdx) || qIdx < 0 || !Number.isSafeInteger(oIdx) || oIdx < 0) return
+        const group = Array.isArray(approval.decisions) ? approval.decisions[qIdx] : null
+        if (!group) return
         const payload = buildApprovePayload(approval, {
           choiceLabel,
           questionIndex: qIdx,
+          questionText: group.question,
+          multi: Boolean(group.multi),
           choiceIndex: oIdx
         })
         void runAction(id, () => window.orca.plugin.request('triage.approve', payload))
@@ -1191,6 +1535,7 @@
     if (!(el instanceof HTMLTextAreaElement)) return
     const vKey = el.getAttribute('data-composer-key')
     if (!vKey) return
+    captureComposerContextIfApproval(vKey)
     state.composerDrafts[vKey] = el.value
     const sendBtn = dom.content.querySelector(
       `button[data-action="send-composer"][data-vkey="${CSS.escape(vKey)}"]`
@@ -1313,12 +1658,11 @@
     }
 
     if (/^[1-9]$/.test(event.key) && approval) {
-      if (
-        state.busyIds.size > 0 ||
-        isSendBlocked() ||
-        approval.requiresManualReview ||
-        approval.canQuickReply === false
-      ) {
+      if (state.busyIds.size > 0 || isSendBlocked() || approval.requiresManualReview) {
+        return
+      }
+      const structured = isStructuredApproval(approval)
+      if (!structured && approval.canQuickReply === false) {
         return
       }
       const targetIdx = Number(event.key) - 1
@@ -1338,12 +1682,19 @@
       }
       if (picked && picked.opt) {
         event.preventDefault()
-        const payload = buildApprovePayload(approval, {
-          choiceLabel: picked.opt.label,
-          questionIndex: picked.qIdx,
-          choiceIndex: picked.oIdx
-        })
-        void runAction(selId, () => window.orca.plugin.request('triage.approve', payload))
+        if (structured) {
+          toggleDecisionOption(selKey, approval, picked.qIdx, picked.oIdx)
+        } else {
+          const pickedGroup = decisions[picked.qIdx]
+          const payload = buildApprovePayload(approval, {
+            choiceLabel: picked.opt.label,
+            questionIndex: picked.qIdx,
+            questionText: pickedGroup.question,
+            multi: Boolean(pickedGroup.multi),
+            choiceIndex: picked.oIdx
+          })
+          void runAction(selId, () => window.orca.plugin.request('triage.approve', payload))
+        }
       }
     }
   })
@@ -1413,6 +1764,8 @@
     state.knownVersions.clear()
     state.busyIds.clear()
     state.composerDrafts = Object.create(null)
+    state.composerContexts = Object.create(null)
+    state.decisionSelections = Object.create(null)
     state.openComposerKey = null
     state.openSnoozeKey = null
     state.selectedKey = null

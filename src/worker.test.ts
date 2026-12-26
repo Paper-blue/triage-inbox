@@ -272,6 +272,8 @@ describe('worker integration', () => {
       expectedVersion: 3,
       versionKey: 'v3:e4547:e4548',
       questionIndex: 0,
+      questionText: 'Proceed with staging rollout?',
+      multi: false,
       choiceIndex: 0,
       choiceLabel: 'Approve staging deploy'
     })
@@ -367,6 +369,8 @@ describe('worker integration', () => {
       expectedLastEventId: 'e4548',
       expectedVersion: 3,
       questionIndex: 0,
+      questionText: 'Proceed with staging rollout?',
+      multi: false,
       choiceIndex: 0,
       choiceLabel: 'Approve staging deploy'
     })
@@ -385,12 +389,50 @@ describe('worker integration', () => {
       expectedLastEventId: 'e4548',
       expectedVersion: 3,
       questionIndex: 0,
+      questionText: 'Proceed with staging rollout?',
+      multi: false,
       choiceIndex: 0,
       choiceLabel: 'Approve staging deploy'
     })
     assert.equal(badLastEv.ok, false)
     assert.equal(badLastEv.code, 'ITEM_CHANGED')
     liveItemState.lastEventId = 'e4548'
+
+    // 4b. P1 #1: Missing questionText / multi rejected (INVALID_BINDING), and live questionText change with same option label rejected (OPTION_MISMATCH)!
+    const missingQuestionText = await worker.request('triage.approve', {
+      id: 'bot-item:u-124',
+      itemUid: 'u-124',
+      itemNumber: 124,
+      botName: 'Deploy Bot',
+      expectedEventId: 'e4547',
+      expectedLastEventId: 'e4548',
+      expectedVersion: 3,
+      questionIndex: 0,
+      choiceIndex: 0,
+      choiceLabel: 'Approve staging deploy'
+    })
+    assert.equal(missingQuestionText.ok, false)
+    assert.equal(missingQuestionText.code, 'INVALID_BINDING')
+
+    const origQuestion = liveItemState.question!.decisions![0].question
+    liveItemState.question!.decisions![0].question = 'Proceed with production wipe?'
+    const changedQuestionSameLabel = await worker.request('triage.approve', {
+      id: 'bot-item:u-124',
+      itemUid: 'u-124',
+      itemNumber: 124,
+      botName: 'Deploy Bot',
+      expectedEventId: 'e4547',
+      expectedLastEventId: 'e4548',
+      expectedVersion: 3,
+      questionIndex: 0,
+      questionText: origQuestion,
+      multi: false,
+      choiceIndex: 0,
+      choiceLabel: 'Approve staging deploy'
+    })
+    assert.equal(changedQuestionSameLabel.ok, false)
+    assert.equal(changedQuestionSameLabel.code, 'OPTION_MISMATCH')
+    liveItemState.question!.decisions![0].question = origQuestion
 
     // 5. Blocked agent missing updatedAt rejected
     const noTsBlocked = await worker.request('triage.approve', {
@@ -402,7 +444,8 @@ describe('worker integration', () => {
     assert.equal(sentReplies.length, 0)
     await worker.deactivate()
 
-    // 6. Complex multi-select bot item MUST reject even customText!
+    // 6. Single-question multi-select supports customText AND structured answers,
+    //    while rejecting legacy single-select choiceIndex without answers!
     const multi = makeFakeCli({ multiDecision: true })
     const worker2 = await mountWorker(
       {
@@ -413,20 +456,318 @@ describe('worker integration', () => {
       { host }
     )
     await worker2.request('triage.snapshot', { force: true })
-    const customOnMulti = await worker2.request('triage.approve', {
+
+    // Legacy single-select payload on a multi:true item MUST be rejected
+    const singleOnMulti = await worker2.request('triage.approve', {
       id: 'bot-item:u-124',
       itemUid: 'u-124',
       itemNumber: 124,
       botName: 'Deploy Bot',
       expectedEventId: 'e4547',
+      expectedLastEventId: 'e4548',
       expectedVersion: 3,
+      versionKey: 'v3:e4547:e4548',
       questionIndex: 0,
-      customText: 'Pick both regions'
+      questionText: 'Select target regions',
+      multi: false,
+      choiceIndex: 0,
+      choiceLabel: 'us-east-1'
     })
-    assert.equal(customOnMulti.ok, false)
-    assert.equal(customOnMulti.code, 'MANUAL_REVIEW_REQUIRED')
+    assert.equal(singleOnMulti.ok, false)
+    assert.equal(singleOnMulti.code, 'OPTION_MISMATCH')
     assert.equal(multi.sentReplies.length, 0)
+
+    // Structured multi-select with tampered label or mismatched questionText MUST be rejected
+    const tamperedMulti = await worker2.request('triage.approve', {
+      id: 'bot-item:u-124',
+      itemUid: 'u-124',
+      itemNumber: 124,
+      botName: 'Deploy Bot',
+      expectedEventId: 'e4547',
+      expectedLastEventId: 'e4548',
+      expectedVersion: 3,
+      versionKey: 'v3:e4547:e4548',
+      answers: [
+        {
+          questionIndex: 0,
+          questionText: 'Select target regions',
+          multi: true,
+          selectedChoiceIndices: [0, 1],
+          selectedChoiceLabels: ['us-east-1', 'ap-south-1']
+        }
+      ]
+    })
+    assert.equal(tamperedMulti.ok, false)
+    assert.equal(tamperedMulti.code, 'OPTION_MISMATCH')
+    assert.equal(multi.sentReplies.length, 0)
+
+    const wrongQTextMulti = await worker2.request('triage.approve', {
+      id: 'bot-item:u-124',
+      itemUid: 'u-124',
+      itemNumber: 124,
+      botName: 'Deploy Bot',
+      expectedEventId: 'e4547',
+      expectedLastEventId: 'e4548',
+      expectedVersion: 3,
+      versionKey: 'v3:e4547:e4548',
+      answers: [
+        {
+          questionIndex: 0,
+          questionText: 'Delete target regions?',
+          multi: true,
+          selectedChoiceIndices: [0, 1],
+          selectedChoiceLabels: ['us-east-1', 'eu-west-1']
+        }
+      ]
+    })
+    assert.equal(wrongQTextMulti.ok, false)
+    assert.equal(wrongQTextMulti.code, 'OPTION_MISMATCH')
+    assert.equal(multi.sentReplies.length, 0)
+
+    // Valid structured multi-select submission succeeds and formats in Orca native `question → label1, label2` syntax
+    const validMulti = await worker2.request('triage.approve', {
+      id: 'bot-item:u-124',
+      itemUid: 'u-124',
+      itemNumber: 124,
+      botName: 'Deploy Bot',
+      expectedEventId: 'e4547',
+      expectedLastEventId: 'e4548',
+      expectedVersion: 3,
+      versionKey: 'v3:e4547:e4548',
+      answers: [
+        {
+          questionIndex: 0,
+          questionText: 'Select target regions',
+          multi: true,
+          selectedChoiceIndices: [1, 0],
+          selectedChoiceLabels: ['eu-west-1', 'us-east-1']
+        }
+      ]
+    })
+    assert.equal(validMulti.ok, true)
+    assert.equal(multi.sentReplies.length, 1)
+    assert.equal(
+      multi.sentReplies[0]?.text,
+      '[审批决策 · 事项 #124「Promote v2.4.0-rc2 to staging」]\nSelect target regions → us-east-1, eu-west-1'
+    )
     await worker2.deactivate()
+
+    // 7. Single-question multi-select also allows inline customText when user types custom reply
+    const multiCustom = makeFakeCli({ multiDecision: true })
+    const host3 = mockHost({
+      results: {
+        'workspace.list': { workspaces: [], truncated: false },
+        'workspace.readContext': null,
+        'statusBar.update': { ok: true }
+      }
+    })
+    const worker3 = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          createWorkerRuntime(orca, { cli: multiCustom.cli, now: () => NOW, enablePolling: false })
+        }
+      },
+      { host: host3 }
+    )
+    await worker3.request('triage.snapshot', { force: true })
+    const customOnMulti = await worker3.request('triage.approve', {
+      id: 'bot-item:u-124',
+      itemUid: 'u-124',
+      itemNumber: 124,
+      botName: 'Deploy Bot',
+      expectedEventId: 'e4547',
+      expectedLastEventId: 'e4548',
+      expectedVersion: 3,
+      versionKey: 'v3:e4547:e4548',
+      questionIndex: 0,
+      questionText: 'Select target regions',
+      multi: true,
+      customText: 'Deploy us-east-1 first, then eu-west-1 tomorrow'
+    })
+    assert.equal(customOnMulti.ok, true)
+    assert.equal(multiCustom.sentReplies.length, 1)
+    await worker3.deactivate()
+  })
+
+  test('Multi-question approvals: validates every question index, multi flag, and label against live showBotItem and formats all lines cleanly', async () => {
+    const multiQ = makeFakeCli()
+    multiQ.liveItemState.question = {
+      eventId: 'e7777',
+      gist: 'Configure release settings before promoting.',
+      decisions: [
+        {
+          question: 'Select rollout ring',
+          multi: false,
+          replies: [
+            { label: 'Canary 10%', detail: 'Low blast radius', recommended: true },
+            { label: 'Full 100%', detail: 'Immediate rollout', recommended: false }
+          ]
+        },
+        {
+          question: 'Enable safeguards',
+          multi: true,
+          replies: [
+            { label: 'Auto-rollback', recommended: true },
+            { label: 'Strict CSP', recommended: false },
+            { label: 'Audit logging', recommended: false }
+          ]
+        }
+      ]
+    }
+    multiQ.liveItemState.lastEventId = 'e7778'
+    multiQ.liveItemState.version = 5
+
+    const host = mockHost({
+      results: {
+        'workspace.list': { workspaces: [], truncated: false },
+        'workspace.readContext': null,
+        'statusBar.update': { ok: true }
+      }
+    })
+    const worker = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          createWorkerRuntime(orca, { cli: multiQ.cli, now: () => NOW, enablePolling: false })
+        }
+      },
+      { host }
+    )
+    const snap = await worker.request('triage.snapshot', { force: true })
+    assert.equal(snap.approvals[0]?.requiresManualReview, false)
+    assert.equal(snap.approvals[0]?.canQuickReply, false)
+
+    const basePayload = {
+      id: 'bot-item:u-124',
+      itemUid: 'u-124',
+      itemNumber: 124,
+      botName: 'Deploy Bot',
+      expectedEventId: 'e7777',
+      expectedLastEventId: 'e7778',
+      expectedVersion: 5,
+      versionKey: 'v5:e7777:e7778'
+    }
+
+    // 1. Bare customText without structured answers on multi-question MUST be rejected
+    const bareCustom = await worker.request('triage.approve', {
+      ...basePayload,
+      questionIndex: 0,
+      customText: 'Go ahead'
+    })
+    assert.equal(bareCustom.ok, false)
+    assert.equal(bareCustom.code, 'INVALID_BINDING')
+
+    // 2. Partial answers (missing Q2) MUST be rejected
+    const partialAns = await worker.request('triage.approve', {
+      ...basePayload,
+      answers: [
+        {
+          questionIndex: 0,
+          questionText: 'Select rollout ring',
+          multi: false,
+          selectedChoiceIndices: [0],
+          selectedChoiceLabels: ['Canary 10%']
+        }
+      ]
+    })
+    assert.equal(partialAns.ok, false)
+    assert.equal(partialAns.code, 'INVALID_BINDING')
+
+    // 3. Multiple indices on single-select Q1 MUST be rejected
+    const multiOnSingle = await worker.request('triage.approve', {
+      ...basePayload,
+      answers: [
+        {
+          questionIndex: 0,
+          questionText: 'Select rollout ring',
+          multi: false,
+          selectedChoiceIndices: [0, 1],
+          selectedChoiceLabels: ['Canary 10%', 'Full 100%']
+        },
+        {
+          questionIndex: 1,
+          questionText: 'Enable safeguards',
+          multi: true,
+          selectedChoiceIndices: [0],
+          selectedChoiceLabels: ['Auto-rollback']
+        }
+      ]
+    })
+    assert.equal(multiOnSingle.ok, false)
+    assert.equal(multiOnSingle.code, 'OPTION_MISMATCH')
+
+    // 4. Live showBotItem mutates Q2 from multi:true to multi:false before send -> rejected!
+    const origShow = multiQ.cli.showBotItem.bind(multiQ.cli)
+    let flipQ2ToSingle = true
+    multiQ.cli.showBotItem = async (uid) => {
+      const res = await origShow(uid)
+      if (flipQ2ToSingle && res.ok && res.item?.question?.decisions) {
+        return {
+          ...res,
+          item: {
+            ...res.item,
+            question: {
+              ...res.item.question,
+              decisions: res.item.question.decisions.map((d, idx) =>
+                idx === 1 ? { ...d, multi: false } : d
+              )
+            }
+          }
+        }
+      }
+      return res
+    }
+    const flippedLive = await worker.request('triage.approve', {
+      ...basePayload,
+      answers: [
+        {
+          questionIndex: 0,
+          questionText: 'Select rollout ring',
+          multi: false,
+          selectedChoiceIndices: [0],
+          selectedChoiceLabels: ['Canary 10%']
+        },
+        {
+          questionIndex: 1,
+          questionText: 'Enable safeguards',
+          multi: true,
+          selectedChoiceIndices: [0, 2],
+          selectedChoiceLabels: ['Auto-rollback', 'Audit logging']
+        }
+      ]
+    })
+    assert.equal(flippedLive.ok, false)
+    assert.equal(flippedLive.code, 'OPTION_MISMATCH')
+    assert.equal(multiQ.sentReplies.length, 0)
+
+    // 5. Valid live check & full structured multi-question submission succeeds!
+    flipQ2ToSingle = false
+    const okRes = await worker.request('triage.approve', {
+      ...basePayload,
+      answers: [
+        {
+          questionIndex: 0,
+          questionText: 'Select rollout ring',
+          multi: false,
+          selectedChoiceIndices: [0],
+          selectedChoiceLabels: ['Canary 10%']
+        },
+        {
+          questionIndex: 1,
+          questionText: 'Enable safeguards',
+          multi: true,
+          selectedChoiceIndices: [2, 0],
+          selectedChoiceLabels: ['Audit logging', 'Auto-rollback']
+        }
+      ]
+    })
+    assert.equal(okRes.ok, true)
+    assert.equal(multiQ.sentReplies.length, 1)
+    assert.equal(
+      multiQ.sentReplies[0]?.text,
+      '[审批决策 · 事项 #124「Promote v2.4.0-rc2 to staging」]\nSelect rollout ring → Canary 10%\nEnable safeguards → Auto-rollback, Audit logging'
+    )
+
+    await worker.deactivate()
   })
 
   test('Item 4: instant removal + broadcast on approve, and stale in-flight refresh cannot resurrect answered item', async () => {
@@ -464,6 +805,8 @@ describe('worker integration', () => {
       expectedVersion: 3,
       versionKey: 'v3:e4547:e4548',
       questionIndex: 0,
+      questionText: 'Proceed with staging rollout?',
+      multi: false,
       choiceIndex: 0,
       choiceLabel: 'Approve staging deploy'
     })
@@ -490,6 +833,8 @@ describe('worker integration', () => {
       expectedVersion: 3,
       versionKey: 'v3:e4547:e4548',
       questionIndex: 0,
+      questionText: 'Proceed with staging rollout?',
+      multi: false,
       choiceIndex: 0,
       choiceLabel: 'Approve staging deploy'
     })
@@ -635,6 +980,8 @@ describe('worker integration', () => {
         expectedVersion: 4,
         versionKey: 'v4:e9999:e9999',
         questionIndex: 0,
+        questionText: 'Proceed with staging rollout?',
+        multi: false,
         choiceIndex: 0,
         choiceLabel: 'Approve staging deploy'
       }),
@@ -648,6 +995,8 @@ describe('worker integration', () => {
         expectedVersion: 4,
         versionKey: 'v4:e9999:e9999',
         questionIndex: 0,
+        questionText: 'Proceed with staging rollout?',
+        multi: false,
         choiceIndex: 0,
         choiceLabel: 'Approve staging deploy'
       })
@@ -702,6 +1051,8 @@ describe('worker integration', () => {
       expectedVersion: 3,
       versionKey: 'v3:e4547:e4548',
       questionIndex: 0,
+      questionText: 'Proceed with staging rollout?',
+      multi: false,
       choiceIndex: 0,
       choiceLabel: 'Approve staging deploy'
     })
@@ -827,6 +1178,8 @@ describe('worker integration', () => {
       expectedVersion: 3,
       versionKey: 'v3:e4547:e4548',
       questionIndex: 0,
+      questionText: 'Proceed with staging rollout?',
+      multi: false,
       choiceIndex: 0,
       choiceLabel: 'Approve staging deploy'
     })
@@ -956,6 +1309,8 @@ if (args[0] === 'agent' && args[1] === 'read') {
 
       const wrappedCli: OrcaCliClient = {
         ...realCli,
+        // Exercise the sendChatReply({ beforeSpawn }) queue-wait guard specifically in this test
+        verifyAndSendBotItemApproval: undefined,
         async listBots() {
           // Allow background refresh to complete while realCli's semaphore is held by readLatestReply
           return { ok: true, data: [{ id: 'b2', name: 'Deploy Bot', agent: 'opencode' }] }
@@ -1018,6 +1373,9 @@ if (args[0] === 'agent' && args[1] === 'read') {
         async listBotChats() {
           return { ok: true, data: [] }
         },
+        async listBotWork() {
+          return { ok: true, data: [] }
+        },
         async listAgents() {
           return { ok: true, data: [] }
         },
@@ -1076,6 +1434,8 @@ if (args[0] === 'agent' && args[1] === 'read') {
         expectedVersion: 3,
         versionKey: 'v3:e4547:e4548',
         questionIndex: 0,
+        questionText: 'Proceed?',
+        multi: false,
         choiceIndex: 0,
         choiceLabel: 'Approve staging deploy'
       })
@@ -1095,5 +1455,540 @@ if (args[0] === 'agent' && args[1] === 'read') {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  test('TOCTOU semaphore queue guard (multi-select): mutating options while multi-select submission waits for CLI semaphore spawns ZERO agent send processes', async () => {
+    if (process.platform === 'win32') return
+
+    const dir = mkdtempSync(join(tmpdir(), 'triage-toctou-multi-'))
+    const binPath = join(dir, 'fake-orca')
+    const logPath = join(dir, 'spawn.log')
+    const holdFlagPath = join(dir, 'hold.flag')
+    const versionFilePath = join(dir, 'version.txt')
+
+    writeFileSync(versionFilePath, 'v1', 'utf8')
+    writeFileSync(logPath, '', 'utf8')
+
+    const script = `#!/usr/bin/env node
+const fs = require('fs');
+const args = process.argv.slice(2);
+const logPath = ${JSON.stringify(logPath)};
+const holdFlagPath = ${JSON.stringify(holdFlagPath)};
+const versionFilePath = ${JSON.stringify(versionFilePath)};
+fs.appendFileSync(logPath, args.slice(0, 3).join(' ') + '\\n');
+
+const v1Multi = {
+  uid: 'u-multi',
+  number: 205,
+  owner: { botId: 'b2', name: 'Deploy Bot' },
+  title: 'Select rollout regions',
+  status: 'needs_you',
+  version: 2,
+  lastEventId: 'em1',
+  chat: { id: 'c-deploy', kind: 'chat', title: 'Rollout regions' },
+  question: {
+    eventId: 'em1',
+    gist: 'Choose regions.',
+    decisions: [{
+      question: 'Pick clusters',
+      multi: true,
+      replies: [
+        { label: 'us-east-1', recommended: true },
+        { label: 'eu-west-1', recommended: false }
+      ]
+    }]
+  },
+  lastActivityAt: ${NOW - 60_000}
+};
+
+const v2Multi = {
+  ...v1Multi,
+  version: 3,
+  lastEventId: 'em2',
+  question: {
+    eventId: 'em2',
+    gist: 'Options changed.',
+    decisions: [{
+      question: 'Pick clusters',
+      multi: true,
+      replies: [
+        { label: 'us-west-2', recommended: true },
+        { label: 'ap-northeast-1', recommended: false }
+      ]
+    }]
+  }
+};
+
+function currentItem() {
+  return fs.readFileSync(versionFilePath, 'utf8').trim() === 'v2' ? v2Multi : v1Multi;
+}
+
+if (args[0] === 'agent' && args[1] === 'read') {
+  const waitLoop = () => {
+    if (fs.existsSync(holdFlagPath)) {
+      setTimeout(waitLoop, 15);
+      return;
+    }
+    console.log(JSON.stringify({ ok: true, result: { entries: [{ kind: 'message', role: 'assistant', text: 'ok' }] } }));
+  };
+  waitLoop();
+} else if (args[0] === 'agent' && args[1] === 'send') {
+  fs.appendFileSync(logPath, 'AGENT_SEND_SPAWNED\\n');
+  console.log(JSON.stringify({ ok: true, result: { accepted: true } }));
+} else if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+  console.log(JSON.stringify({ ok: true, result: { item: currentItem() } }));
+} else {
+  console.log(JSON.stringify({ ok: true, result: {} }));
+}
+`
+    try {
+      writeFileSync(binPath, script, 'utf8')
+      chmodSync(binPath, 0o755)
+
+      const realCli = createOrcaCliClient(binPath, { maxConcurrency: 1 })
+      let holdPromise: Promise<unknown> | null = null
+      let refreshAfterShow: (() => Promise<void>) | null = null
+
+      const wrappedCli: OrcaCliClient = {
+        ...realCli,
+        // Exercise the sendChatReply({ beforeSpawn }) queue-wait guard specifically in this test
+        verifyAndSendBotItemApproval: undefined,
+        async listBots() {
+          return { ok: true, data: [{ id: 'b2', name: 'Deploy Bot', agent: 'opencode' }] }
+        },
+        async listBotItems() {
+          const isV2 = readFileSync(versionFilePath, 'utf8').trim() === 'v2'
+          return {
+            ok: true,
+            data: [
+              isV2
+                ? {
+                    uid: 'u-multi',
+                    number: 205,
+                    owner: { botId: 'b2', name: 'Deploy Bot' },
+                    title: 'Select rollout regions',
+                    status: 'needs_you',
+                    version: 3,
+                    lastEventId: 'em2',
+                    chat: { id: 'c-deploy', kind: 'chat', title: 'Rollout regions' },
+                    question: {
+                      eventId: 'em2',
+                      gist: 'Options changed.',
+                      decisions: [
+                        {
+                          question: 'Pick clusters',
+                          multi: true,
+                          replies: [
+                            { label: 'us-west-2', recommended: true },
+                            { label: 'ap-northeast-1', recommended: false }
+                          ]
+                        }
+                      ]
+                    },
+                    lastActivityAt: NOW - 60_000
+                  }
+                : {
+                    uid: 'u-multi',
+                    number: 205,
+                    owner: { botId: 'b2', name: 'Deploy Bot' },
+                    title: 'Select rollout regions',
+                    status: 'needs_you',
+                    version: 2,
+                    lastEventId: 'em1',
+                    chat: { id: 'c-deploy', kind: 'chat', title: 'Rollout regions' },
+                    question: {
+                      eventId: 'em1',
+                      gist: 'Choose regions.',
+                      decisions: [
+                        {
+                          question: 'Pick clusters',
+                          multi: true,
+                          replies: [
+                            { label: 'us-east-1', recommended: true },
+                            { label: 'eu-west-1', recommended: false }
+                          ]
+                        }
+                      ]
+                    },
+                    lastActivityAt: NOW - 60_000
+                  }
+            ]
+          }
+        },
+        async listBotChats() {
+          return { ok: true, data: [] }
+        },
+        async listBotWork() {
+          return { ok: true, data: [] }
+        },
+        async listAgents() {
+          return { ok: true, data: [] }
+        },
+        async showBotItem(uid) {
+          const res = await realCli.showBotItem(uid)
+          writeFileSync(holdFlagPath, '1', 'utf8')
+          holdPromise = realCli.readLatestReply('c-deploy')
+          return res
+        },
+        async sendChatReply(sid, text, botName, sendOpts) {
+          const sendPromise = realCli.sendChatReply(sid, text, botName, sendOpts)
+          writeFileSync(versionFilePath, 'v2', 'utf8')
+          await refreshAfterShow?.()
+          rmSync(holdFlagPath, { force: true })
+          await holdPromise
+          return sendPromise
+        }
+      }
+
+      const host = mockHost({
+        results: {
+          'workspace.list': { workspaces: [], truncated: false },
+          'workspace.readContext': null,
+          'statusBar.update': { ok: true }
+        }
+      })
+
+      const worker = await mountWorker(
+        {
+          default(orca: OrcaWorkerApi) {
+            createWorkerRuntime(orca, { cli: wrappedCli, now: () => NOW, enablePolling: false })
+          }
+        },
+        { host }
+      )
+
+      refreshAfterShow = async () => {
+        await worker.request('triage.snapshot', { force: true })
+      }
+
+      await worker.request('triage.snapshot', { force: true })
+      const res = await worker.request('triage.approve', {
+        id: 'bot-item:u-multi',
+        itemUid: 'u-multi',
+        itemNumber: 205,
+        botName: 'Deploy Bot',
+        expectedEventId: 'em1',
+        expectedLastEventId: 'em1',
+        expectedVersion: 2,
+        versionKey: 'v2:em1:em1',
+        answers: [
+          {
+            questionIndex: 0,
+            questionText: 'Pick clusters',
+            multi: true,
+            selectedChoiceIndices: [0, 1],
+            selectedChoiceLabels: ['us-east-1', 'eu-west-1']
+          }
+        ]
+      })
+
+      assert.equal(res.ok, false)
+      assert.equal(res.code, 'ITEM_CHANGED')
+
+      const spawnLog = readFileSync(logPath, 'utf8')
+      assert.equal(
+        spawnLog.includes('AGENT_SEND_SPAWNED'),
+        false,
+        'agent send process MUST NOT spawn when multi-select options mutated during semaphore wait'
+      )
+
+      await worker.deactivate()
+      realCli.dispose?.()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('P1 #2 regression: atomic in-slot showBotItem + beforeSpawn + send catches v2 mutation while queued behind saturated semaphore WITHOUT any background refresh (zero agent send spawned)', async () => {
+    if (process.platform === 'win32') return
+
+    const dir = mkdtempSync(join(tmpdir(), 'triage-atomic-slot-'))
+    const binPath = join(dir, 'fake-orca')
+    const logPath = join(dir, 'spawn.log')
+    const holdFlagPath = join(dir, 'hold.flag')
+    const versionFilePath = join(dir, 'version.txt')
+
+    writeFileSync(versionFilePath, 'v1', 'utf8')
+    writeFileSync(logPath, '', 'utf8')
+
+    const script = `#!/usr/bin/env node
+const fs = require('fs');
+const args = process.argv.slice(2);
+const logPath = ${JSON.stringify(logPath)};
+const holdFlagPath = ${JSON.stringify(holdFlagPath)};
+const versionFilePath = ${JSON.stringify(versionFilePath)};
+fs.appendFileSync(logPath, args.slice(0, 3).join(' ') + '\\n');
+
+const v1Item = {
+  uid: 'u-atomic',
+  number: 301,
+  owner: { botId: 'b2', name: 'Deploy Bot' },
+  title: 'Rollout atomic check',
+  status: 'needs_you',
+  version: 2,
+  lastEventId: 'ea1',
+  chat: { id: 'c-deploy', kind: 'chat', title: 'Atomic rollout' },
+  question: {
+    eventId: 'ea1',
+    gist: 'Select target clusters.',
+    decisions: [{
+      question: 'Deploy to staging clusters?',
+      multi: true,
+      replies: [
+        { label: 'us-east-1', recommended: true },
+        { label: 'eu-west-1', recommended: false }
+      ]
+    }]
+  },
+  lastActivityAt: ${NOW - 60_000}
+};
+
+// Mutated v2 on server (NO background refresh will run; lastSnapshot stays on v1!)
+const v2Item = {
+  ...v1Item,
+  version: 3,
+  lastEventId: 'ea2',
+  question: {
+    eventId: 'ea2',
+    gist: 'Question changed while queued.',
+    decisions: [{
+      question: 'Wipe production clusters?',
+      multi: true,
+      replies: [
+        { label: 'us-east-1', recommended: false },
+        { label: 'eu-west-1', recommended: false }
+      ]
+    }]
+  }
+};
+
+function currentItem() {
+  return fs.readFileSync(versionFilePath, 'utf8').trim() === 'v2' ? v2Item : v1Item;
+}
+
+if (args[0] === 'agent' && args[1] === 'read') {
+  const waitLoop = () => {
+    if (fs.existsSync(holdFlagPath)) {
+      setTimeout(waitLoop, 15);
+      return;
+    }
+    console.log(JSON.stringify({ ok: true, result: { entries: [{ kind: 'message', role: 'assistant', text: 'ok' }] } }));
+  };
+  waitLoop();
+} else if (args[0] === 'agent' && args[1] === 'send') {
+  fs.appendFileSync(logPath, 'AGENT_SEND_SPAWNED\\n');
+  console.log(JSON.stringify({ ok: true, result: { accepted: true } }));
+} else if (args[0] === 'bot' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { bots: [{ id: 'b2', name: 'Deploy Bot', agent: 'opencode' }] } }));
+} else if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { items: [currentItem()] } }));
+} else if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+  console.log(JSON.stringify({ ok: true, result: { item: currentItem() } }));
+} else if (args[0] === 'bot' && args[1] === 'chats') {
+  console.log(JSON.stringify({ ok: true, result: { chats: [] } }));
+} else if (args[0] === 'bot' && args[1] === 'work' && args[2] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { items: [] } }));
+} else if (args[0] === 'agent' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { agents: [] } }));
+} else {
+  console.log(JSON.stringify({ ok: true, result: {} }));
+}
+`
+    try {
+      writeFileSync(binPath, script, 'utf8')
+      chmodSync(binPath, 0o755)
+
+      // Pure real OrcaCliClient with maxConcurrency: 1 (no mocking of verifyAndSendBotItemApproval!)
+      const realCli = createOrcaCliClient(binPath, { maxConcurrency: 1 })
+      const host = mockHost({
+        results: {
+          'workspace.list': { workspaces: [], truncated: false },
+          'workspace.readContext': null,
+          'statusBar.update': { ok: true }
+        }
+      })
+
+      const worker = await mountWorker(
+        {
+          default(orca: OrcaWorkerApi) {
+            createWorkerRuntime(orca, { cli: realCli, now: () => NOW, enablePolling: false })
+          }
+        },
+        { host }
+      )
+
+      // Load initial v1 snapshot into worker
+      const snap = await worker.request('triage.snapshot', { force: true })
+      assert.equal(snap.approvals[0]?.versionKey, 'v2:ea1:ea1')
+
+      // 1. Saturate the single CLI semaphore slot with an in-flight read
+      writeFileSync(holdFlagPath, '1', 'utf8')
+      const holderPromise = realCli.readLatestReply('c-deploy')
+      await new Promise((r) => setTimeout(r, 30))
+
+      // 2. Start triage.approve while slot is saturated -> queues inside verifyAndSendBotItemApproval
+      const approvePromise = worker.request('triage.approve', {
+        id: 'bot-item:u-atomic',
+        itemUid: 'u-atomic',
+        itemNumber: 301,
+        botName: 'Deploy Bot',
+        expectedEventId: 'ea1',
+        expectedLastEventId: 'ea1',
+        expectedVersion: 2,
+        versionKey: 'v2:ea1:ea1',
+        answers: [
+          {
+            questionIndex: 0,
+            questionText: 'Deploy to staging clusters?',
+            multi: true,
+            selectedChoiceIndices: [0, 1],
+            selectedChoiceLabels: ['us-east-1', 'eu-west-1']
+          }
+        ]
+      })
+      await new Promise((r) => setTimeout(r, 30))
+
+      // 3. Server mutates to v2 while approve is queued — with ZERO background refresh!
+      writeFileSync(versionFilePath, 'v2', 'utf8')
+
+      // 4. Release the saturated semaphore slot -> approve acquires slot, runs live showBotItem IN-SLOT, detects v2!
+      rmSync(holdFlagPath, { force: true })
+      await holderPromise
+      const res = await approvePromise
+
+      assert.equal(res.ok, false)
+      assert.equal(res.code, 'ITEM_CHANGED')
+
+      const spawnLog = readFileSync(logPath, 'utf8')
+      assert.equal(
+        spawnLog.includes('AGENT_SEND_SPAWNED'),
+        false,
+        'Atomic in-slot live verification MUST prevent agent send spawn even with zero background refresh'
+      )
+
+      await worker.deactivate()
+      realCli.dispose?.()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('Custom-reply live transition guard: rejects question->questionless, questionless->question, and questionText/multi drift on customText submissions', async () => {
+    const host1 = mockHost({
+      results: {
+        'workspace.list': { workspaces: [], truncated: false },
+        'workspace.readContext': null,
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    // 1. Snapshot has 1 question, but live showBotItem mutates to decisions: [] (question -> questionless) -> MUST reject!
+    const qToEmpty = makeFakeCli()
+    const origShow1 = qToEmpty.cli.showBotItem.bind(qToEmpty.cli)
+    qToEmpty.cli.showBotItem = async (uid) => {
+      const res = await origShow1(uid)
+      if (res.ok && res.item) {
+        return {
+          ...res,
+          item: {
+            ...res.item,
+            question: { ...res.item.question, decisions: [] }
+          }
+        }
+      }
+      return res
+    }
+    const w1 = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          createWorkerRuntime(orca, { cli: qToEmpty.cli, now: () => NOW, enablePolling: false })
+        }
+      },
+      { host: host1 }
+    )
+    await w1.request('triage.snapshot', { force: true })
+    const res1 = await w1.request('triage.approve', {
+      id: 'bot-item:u-124',
+      itemUid: 'u-124',
+      itemNumber: 124,
+      botName: 'Deploy Bot',
+      expectedEventId: 'e4547',
+      expectedLastEventId: 'e4548',
+      expectedVersion: 3,
+      versionKey: 'v3:e4547:e4548',
+      questionIndex: 0,
+      hasQuestions: true,
+      questionText: 'Proceed with staging rollout?',
+      multi: false,
+      customText: 'Go ahead with staging'
+    })
+    assert.equal(res1.ok, false)
+    assert.equal(res1.code, 'OPTION_MISMATCH')
+    assert.equal(qToEmpty.sentReplies.length, 0)
+    await w1.deactivate()
+
+    // 2. Snapshot has 0 decisions, but live showBotItem adds a decision (questionless -> question) -> MUST reject!
+    const host2 = mockHost({
+      results: {
+        'workspace.list': { workspaces: [], truncated: false },
+        'workspace.readContext': null,
+        'statusBar.update': { ok: true }
+      }
+    })
+    const emptyToQ = makeFakeCli()
+    emptyToQ.liveItemState.question = {
+      eventId: 'e4547',
+      gist: 'Free-form confirmation needed.',
+      decisions: []
+    }
+    const origShow2 = emptyToQ.cli.showBotItem.bind(emptyToQ.cli)
+    emptyToQ.cli.showBotItem = async (uid) => {
+      const res = await origShow2(uid)
+      if (res.ok && res.item) {
+        return {
+          ...res,
+          item: {
+            ...res.item,
+            question: {
+              ...res.item.question,
+              decisions: [
+                {
+                  question: 'Delete production backups?',
+                  multi: false,
+                  replies: [{ label: 'Confirm', recommended: false }]
+                }
+              ]
+            }
+          }
+        }
+      }
+      return res
+    }
+    const w2 = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          createWorkerRuntime(orca, { cli: emptyToQ.cli, now: () => NOW, enablePolling: false })
+        }
+      },
+      { host: host2 }
+    )
+    await w2.request('triage.snapshot', { force: true })
+    const res2 = await w2.request('triage.approve', {
+      id: 'bot-item:u-124',
+      itemUid: 'u-124',
+      itemNumber: 124,
+      botName: 'Deploy Bot',
+      expectedEventId: 'e4547',
+      expectedLastEventId: 'e4548',
+      expectedVersion: 3,
+      versionKey: 'v3:e4547:e4548',
+      questionIndex: 0,
+      hasQuestions: false,
+      customText: 'Yes, proceed'
+    })
+    assert.equal(res2.ok, false)
+    assert.equal(res2.code, 'OPTION_MISMATCH')
+    assert.equal(emptyToQ.sentReplies.length, 0)
+    await w2.deactivate()
   })
 })

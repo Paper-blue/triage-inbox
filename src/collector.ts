@@ -6,6 +6,7 @@ import type {
   ApprovalItem,
   DecisionGroup,
   ExternalLink,
+  QuestionSelection,
   ReviewItem,
   RunningItem,
   TriageSnapshot,
@@ -64,8 +65,27 @@ export interface RawBotItemLink {
   title?: string | null
   url?: string | null
   state?: string | null
+  agent?: string | null
+  startedAt?: number | null
+  settledAt?: number | null
   number?: number | null
   pr?: RawBotItemPrLink | null
+}
+
+export interface RawBotWorkItem {
+  id?: string
+  title?: string | null
+  agent?: string | null
+  state?: string | null
+  dispatchId?: string | null
+  workspace?: string | null
+  server?: string | null
+  startedAt?: number | null
+  source?: {
+    source?: string | null
+    title?: string | null
+    chatId?: string | null
+  } | null
 }
 
 export interface RawBotItemDecisionReply {
@@ -197,11 +217,38 @@ export interface SendReplyOptions {
   beforeSpawn?: () => string | null
 }
 
+export interface AtomicApprovalSendResult extends SendReplyResult {
+  rejectedByVerifier?: boolean
+  rejectCode?: string
+  rejectMessage?: string
+}
+
+export interface VerifyAndSendBotItemParams {
+  itemUid: string
+  sessionId: string
+  botName?: string
+  verifyLiveItem: (
+    liveRes: ShowBotItemResult
+  ) => { ok: true; payloadText: string } | { ok: false; code: string; message: string }
+  beforeSpawn?: () => string | null
+}
+
+export interface VerifyAndSendBlockedAgentParams {
+  sessionId: string
+  botName?: string
+  payloadText: string
+  verifyLiveAgents: (
+    liveRes: CliFetchResult<RawAgent[]>
+  ) => { ok: true } | { ok: false; code: string; message: string }
+  beforeSpawn?: () => string | null
+}
+
 export interface OrcaCliClient {
   listBots(): Promise<CliFetchResult<RawBot[]>>
   listBotItems(botName: string): Promise<CliFetchResult<RawBotItem[]>>
   showBotItem(itemUid: string): Promise<ShowBotItemResult>
   listBotChats(botName: string): Promise<CliFetchResult<RawBotChat[]>>
+  listBotWork?(botName: string): Promise<CliFetchResult<RawBotWorkItem[]>>
   listAgents(): Promise<CliFetchResult<RawAgent[]>>
   openBotChat(
     botName: string,
@@ -214,6 +261,20 @@ export interface OrcaCliClient {
     botName?: string,
     options?: SendReplyOptions
   ): Promise<SendReplyResult>
+  /**
+   * Acquires ONE CLI semaphore slot and holds it across live `showBotItem` re-verification,
+   * synchronous `beforeSpawn` state check, and `agent send` `execFile` without releasing the slot
+   * in between — eliminating the queue-wait TOCTOU window even when no background refresh occurs.
+   */
+  verifyAndSendBotItemApproval?(
+    params: VerifyAndSendBotItemParams
+  ): Promise<AtomicApprovalSendResult>
+  /**
+   * Same single-slot atomic verify-then-send guarantee for `agent_blocked` chat approvals.
+   */
+  verifyAndSendBlockedAgentApproval?(
+    params: VerifyAndSendBlockedAgentParams
+  ): Promise<AtomicApprovalSendResult>
   readLatestReply(
     sessionId: string
   ): Promise<{ ok: boolean; text: string; code?: CliErrorCode; error?: string }>
@@ -227,6 +288,45 @@ export function isNeedsYouStatus(status: string | null | undefined): boolean {
   if (!status || typeof status !== 'string') return false
   const normalized = status.trim().toLowerCase()
   return normalized === 'needs_you' || normalized === 'needs-you'
+}
+
+const ACTIVE_WORKER_STATES = new Set([
+  'working',
+  'running',
+  'starting',
+  'queued',
+  'pending',
+  'in_progress',
+  'active',
+  'dispatched',
+  'ready'
+])
+
+const TERMINAL_WORKER_STATES = new Set([
+  'completed',
+  'done',
+  'failed',
+  'error',
+  'stopped',
+  'canceled',
+  'cancelled',
+  'abandoned',
+  'rejected',
+  'exited'
+])
+
+/**
+ * Explicit allowlist of non-terminal worker/dispatch states.
+ * Terminal or unknown states (completed, failed, stopped, canceled, null) return false.
+ */
+export function isActiveWorkerState(state: string | null | undefined): boolean {
+  if (!state || typeof state !== 'string') return false
+  return ACTIVE_WORKER_STATES.has(state.trim().toLowerCase())
+}
+
+export function isTerminalWorkerState(state: string | null | undefined): boolean {
+  if (!state || typeof state !== 'string') return false
+  return TERMINAL_WORKER_STATES.has(state.trim().toLowerCase())
 }
 
 /**
@@ -473,6 +573,151 @@ export function createOrcaCliClient(
   const activeChildren = new Set<ChildProcess>()
   let disposed = false
 
+  function execJsonInHeldSlot<T>(
+    args: string[],
+    timeoutMs = 12000,
+    runOpts?: { beforeSpawn?: () => string | null }
+  ): Promise<CliResult<T>> {
+    return new Promise<CliResult<T>>((resolve) => {
+      if (disposed) {
+        resolve({ ok: false, code: 'ABORTED', error: sanitizeCliErrorMessage('ABORTED') })
+        return
+      }
+      if (!orcaBinary) {
+        resolve({
+          ok: false,
+          code: 'CLI_NOT_FOUND',
+          error: sanitizeCliErrorMessage('CLI_NOT_FOUND')
+        })
+        return
+      }
+
+      if (runOpts?.beforeSpawn) {
+        let rejectReason: string | null = null
+        try {
+          rejectReason = runOpts.beforeSpawn()
+        } catch {
+          rejectReason = '发送前状态复核异常，已中止发送'
+        }
+        if (rejectReason) {
+          resolve({
+            ok: false,
+            code: 'PRECHECK_REJECTED',
+            error: rejectReason
+          })
+          return
+        }
+      }
+
+      let settled = false
+      const finish = (res: CliResult<T>) => {
+        if (settled) return
+        settled = true
+        resolve(res)
+      }
+
+      let child: ChildProcess
+      try {
+        child = execFile(
+          orcaBinary,
+          args,
+          {
+            shell: false,
+            windowsHide: true,
+            timeout: timeoutMs,
+            maxBuffer: 12 * 1024 * 1024,
+            env: cleanChildEnv()
+          },
+          (err, stdout) => {
+            activeChildren.delete(child)
+            if (disposed) {
+              finish({ ok: false, code: 'ABORTED', error: sanitizeCliErrorMessage('ABORTED') })
+              return
+            }
+
+            const raw = (stdout || '').trim()
+            if (raw) {
+              try {
+                const parsed = JSON.parse(raw) as {
+                  ok?: boolean
+                  result?: T
+                  error?: { code?: string; message?: string } | string
+                }
+                if (parsed.ok) {
+                  finish({ ok: true, result: parsed.result })
+                  return
+                }
+                const rawCode =
+                  typeof parsed.error === 'object' && parsed.error
+                    ? parsed.error.code
+                    : undefined
+                const classified = classifyStructuredCliError(rawCode)
+                finish({
+                  ok: false,
+                  code: classified.code,
+                  rawCode,
+                  outcomeUnknown: classified.outcomeUnknown,
+                  error: sanitizeCliErrorMessage(classified.code)
+                })
+                return
+              } catch {
+                // Non-JSON output on error -> treat as transport disruption / outcome unknown
+                finish({
+                  ok: false,
+                  code: 'OUTCOME_UNKNOWN',
+                  outcomeUnknown: true,
+                  error: sanitizeCliErrorMessage('OUTCOME_UNKNOWN')
+                })
+                return
+              }
+            }
+
+            const nodeErr = err as (NodeJS.ErrnoException & {
+              killed?: boolean
+              signal?: string
+            }) | null
+            if (nodeErr?.code === 'ENOENT') {
+              finish({
+                ok: false,
+                code: 'CLI_NOT_FOUND',
+                error: sanitizeCliErrorMessage('CLI_NOT_FOUND')
+              })
+              return
+            }
+            // Timeout, killed signal, or empty transport disconnect -> outcome unknown
+            if (
+              nodeErr?.killed ||
+              nodeErr?.code === 'ETIMEDOUT' ||
+              nodeErr?.signal === 'SIGTERM' ||
+              nodeErr?.signal === 'SIGKILL' ||
+              Boolean(nodeErr)
+            ) {
+              finish({
+                ok: false,
+                code: 'OUTCOME_UNKNOWN',
+                outcomeUnknown: true,
+                error: sanitizeCliErrorMessage('OUTCOME_UNKNOWN')
+              })
+              return
+            }
+            finish({
+              ok: false,
+              code: 'REQUEST_FAILED',
+              error: sanitizeCliErrorMessage('REQUEST_FAILED')
+            })
+          }
+        )
+        activeChildren.add(child)
+      } catch {
+        finish({
+          ok: false,
+          code: 'CLI_NOT_FOUND',
+          error: sanitizeCliErrorMessage('CLI_NOT_FOUND')
+        })
+      }
+    })
+  }
+
   async function runJson<T>(
     args: string[],
     timeoutMs = 12000,
@@ -485,139 +730,7 @@ export function createOrcaCliClient(
       return { ok: false, code: 'CLI_NOT_FOUND', error: sanitizeCliErrorMessage('CLI_NOT_FOUND') }
     }
 
-    return semaphore.run(
-      () =>
-        new Promise<CliResult<T>>((resolve) => {
-          if (disposed) {
-            resolve({ ok: false, code: 'ABORTED', error: sanitizeCliErrorMessage('ABORTED') })
-            return
-          }
-
-          if (runOpts?.beforeSpawn) {
-            let rejectReason: string | null = null
-            try {
-              rejectReason = runOpts.beforeSpawn()
-            } catch {
-              rejectReason = '发送前状态复核异常，已中止发送'
-            }
-            if (rejectReason) {
-              resolve({
-                ok: false,
-                code: 'PRECHECK_REJECTED',
-                error: rejectReason
-              })
-              return
-            }
-          }
-
-          let settled = false
-          const finish = (res: CliResult<T>) => {
-            if (settled) return
-            settled = true
-            resolve(res)
-          }
-
-          let child: ChildProcess
-          try {
-            child = execFile(
-              orcaBinary,
-              args,
-              {
-                shell: false,
-                windowsHide: true,
-                timeout: timeoutMs,
-                maxBuffer: 12 * 1024 * 1024,
-                env: cleanChildEnv()
-              },
-              (err, stdout) => {
-                activeChildren.delete(child)
-                if (disposed) {
-                  finish({ ok: false, code: 'ABORTED', error: sanitizeCliErrorMessage('ABORTED') })
-                  return
-                }
-
-                const raw = (stdout || '').trim()
-                if (raw) {
-                  try {
-                    const parsed = JSON.parse(raw) as {
-                      ok?: boolean
-                      result?: T
-                      error?: { code?: string; message?: string } | string
-                    }
-                    if (parsed.ok) {
-                      finish({ ok: true, result: parsed.result })
-                      return
-                    }
-                    const rawCode =
-                      typeof parsed.error === 'object' && parsed.error
-                        ? parsed.error.code
-                        : undefined
-                    const classified = classifyStructuredCliError(rawCode)
-                    finish({
-                      ok: false,
-                      code: classified.code,
-                      rawCode,
-                      outcomeUnknown: classified.outcomeUnknown,
-                      error: sanitizeCliErrorMessage(classified.code)
-                    })
-                    return
-                  } catch {
-                    // Non-JSON output on error -> treat as transport disruption / outcome unknown
-                    finish({
-                      ok: false,
-                      code: 'OUTCOME_UNKNOWN',
-                      outcomeUnknown: true,
-                      error: sanitizeCliErrorMessage('OUTCOME_UNKNOWN')
-                    })
-                    return
-                  }
-                }
-
-                const nodeErr = err as (NodeJS.ErrnoException & {
-                  killed?: boolean
-                  signal?: string
-                }) | null
-                if (nodeErr?.code === 'ENOENT') {
-                  finish({
-                    ok: false,
-                    code: 'CLI_NOT_FOUND',
-                    error: sanitizeCliErrorMessage('CLI_NOT_FOUND')
-                  })
-                  return
-                }
-                // Timeout, killed signal, or empty transport disconnect -> outcome unknown
-                if (
-                  nodeErr?.killed ||
-                  nodeErr?.code === 'ETIMEDOUT' ||
-                  nodeErr?.signal === 'SIGTERM' ||
-                  nodeErr?.signal === 'SIGKILL' ||
-                  Boolean(nodeErr)
-                ) {
-                  finish({
-                    ok: false,
-                    code: 'OUTCOME_UNKNOWN',
-                    outcomeUnknown: true,
-                    error: sanitizeCliErrorMessage('OUTCOME_UNKNOWN')
-                  })
-                  return
-                }
-                finish({
-                  ok: false,
-                  code: 'REQUEST_FAILED',
-                  error: sanitizeCliErrorMessage('REQUEST_FAILED')
-                })
-              }
-            )
-            activeChildren.add(child)
-          } catch {
-            finish({
-              ok: false,
-              code: 'CLI_NOT_FOUND',
-              error: sanitizeCliErrorMessage('CLI_NOT_FOUND')
-            })
-          }
-        })
-    )
+    return semaphore.run(() => execJsonInHeldSlot<T>(args, timeoutMs, runOpts))
   }
 
   return {
@@ -667,7 +780,7 @@ export function createOrcaCliClient(
           'item',
           'list',
           `--bot=${safeBot}`,
-          '--status=needs_you',
+          '--status=needs_you,in_progress',
           `--limit=${ITEM_PAGE_LIMIT}`,
           '--json'
         ]
@@ -779,6 +892,30 @@ export function createOrcaCliClient(
       }
     },
 
+    async listBotWork(botName: string) {
+      const safeBot = validateSafeId(botName)
+      if (!safeBot) {
+        return {
+          ok: false,
+          data: [],
+          degraded: true,
+          code: 'INVALID_INPUT',
+          error: sanitizeCliErrorMessage('INVALID_INPUT')
+        }
+      }
+      const res = await runJson<{ items?: RawBotWorkItem[] }>(
+        ['bot', 'work', 'list', `--bot=${safeBot}`, '--json'],
+        10000
+      )
+      if (!res.ok) {
+        return { ok: false, data: [], degraded: true, code: res.code, error: res.error }
+      }
+      return {
+        ok: true,
+        data: Array.isArray(res.result?.items) ? res.result.items : []
+      }
+    },
+
     async listAgents() {
       const res = await runJson<{ agents?: RawAgent[]; truncated?: boolean }>(
         ['agent', 'list', '--json'],
@@ -875,6 +1012,232 @@ export function createOrcaCliClient(
         }
       }
       return { ok: true, status: 'accepted' }
+    },
+
+    async verifyAndSendBotItemApproval(params: VerifyAndSendBotItemParams) {
+      const safeUid = validateSafeId(params.itemUid)
+      const safeSid = validateSafeId(bareSessionId(params.sessionId))
+      if (!safeUid || !safeSid) {
+        return {
+          ok: false,
+          status: 'failed',
+          code: 'INVALID_INPUT',
+          error: sanitizeCliErrorMessage('INVALID_INPUT')
+        }
+      }
+      if (params.botName !== undefined && !validateSafeId(params.botName)) {
+        return {
+          ok: false,
+          status: 'failed',
+          code: 'INVALID_INPUT',
+          error: sanitizeCliErrorMessage('INVALID_INPUT')
+        }
+      }
+      if (disposed) {
+        return { ok: false, status: 'failed', code: 'ABORTED', error: sanitizeCliErrorMessage('ABORTED') }
+      }
+      if (!orcaBinary) {
+        return {
+          ok: false,
+          status: 'failed',
+          code: 'CLI_NOT_FOUND',
+          error: sanitizeCliErrorMessage('CLI_NOT_FOUND')
+        }
+      }
+
+      // Hold a SINGLE semaphore slot continuously across:
+      //   1) live `bot item show`
+      //   2) `verifyLiveItem`
+      //   3) synchronous `beforeSpawn` guard
+      //   4) `agent send` `execFile`
+      // Zero slot re-acquisition -> impossible to deadlock, impossible to hit a queue-wait TOCTOU window!
+      return semaphore.run(async (): Promise<AtomicApprovalSendResult> => {
+        if (disposed) {
+          return {
+            ok: false,
+            status: 'failed',
+            code: 'ABORTED',
+            error: sanitizeCliErrorMessage('ABORTED')
+          }
+        }
+
+        const showRaw = await execJsonInHeldSlot<{ item?: RawBotItem }>(
+          ['bot', 'item', 'show', `--id=${safeUid}`, '--json'],
+          10000
+        )
+        const showRes: ShowBotItemResult = !showRaw.ok
+          ? { ok: false, code: showRaw.code, error: showRaw.error }
+          : !showRaw.result?.item
+            ? {
+                ok: false,
+                code: 'ITEM_NOT_FOUND',
+                error: sanitizeCliErrorMessage('ITEM_NOT_FOUND')
+              }
+            : { ok: true, item: showRaw.result.item }
+
+        const verified = params.verifyLiveItem(showRes)
+        if (!verified.ok) {
+          return {
+            ok: false,
+            status: 'failed',
+            rejectedByVerifier: true,
+            rejectCode: verified.code,
+            rejectMessage: verified.message,
+            error: verified.message
+          }
+        }
+
+        const safeBody = validateMessageText(verified.payloadText)
+        if (!safeBody) {
+          return {
+            ok: false,
+            status: 'failed',
+            code: 'INVALID_INPUT',
+            error: sanitizeCliErrorMessage('INVALID_INPUT')
+          }
+        }
+
+        const ref = formatSessionRef(safeSid)
+        const sendRaw = await execJsonInHeldSlot(
+          ['agent', 'send', '--json', `--id=${ref}`, `--text=${safeBody}`],
+          20000,
+          { beforeSpawn: params.beforeSpawn }
+        )
+
+        if (!sendRaw.ok) {
+          if (sendRaw.code === 'PRECHECK_REJECTED') {
+            return {
+              ok: false,
+              status: 'failed',
+              code: 'PRECHECK_REJECTED',
+              error: sendRaw.error || '发送前状态复核未通过，已中止发送'
+            }
+          }
+          if (sendRaw.outcomeUnknown || sendRaw.code === 'OUTCOME_UNKNOWN') {
+            return {
+              ok: false,
+              status: 'outcome_unknown',
+              code: 'OUTCOME_UNKNOWN',
+              error: sanitizeCliErrorMessage('OUTCOME_UNKNOWN')
+            }
+          }
+          return {
+            ok: false,
+            status: 'failed',
+            code: sendRaw.code ?? 'REQUEST_FAILED',
+            error: sendRaw.error || sanitizeCliErrorMessage('REQUEST_FAILED')
+          }
+        }
+        return { ok: true, status: 'accepted' }
+      })
+    },
+
+    async verifyAndSendBlockedAgentApproval(params: VerifyAndSendBlockedAgentParams) {
+      const safeSid = validateSafeId(bareSessionId(params.sessionId))
+      const safeBody = validateMessageText(params.payloadText)
+      if (!safeSid || !safeBody) {
+        return {
+          ok: false,
+          status: 'failed',
+          code: 'INVALID_INPUT',
+          error: sanitizeCliErrorMessage('INVALID_INPUT')
+        }
+      }
+      if (params.botName !== undefined && !validateSafeId(params.botName)) {
+        return {
+          ok: false,
+          status: 'failed',
+          code: 'INVALID_INPUT',
+          error: sanitizeCliErrorMessage('INVALID_INPUT')
+        }
+      }
+      if (disposed) {
+        return { ok: false, status: 'failed', code: 'ABORTED', error: sanitizeCliErrorMessage('ABORTED') }
+      }
+      if (!orcaBinary) {
+        return {
+          ok: false,
+          status: 'failed',
+          code: 'CLI_NOT_FOUND',
+          error: sanitizeCliErrorMessage('CLI_NOT_FOUND')
+        }
+      }
+
+      return semaphore.run(async (): Promise<AtomicApprovalSendResult> => {
+        if (disposed) {
+          return {
+            ok: false,
+            status: 'failed',
+            code: 'ABORTED',
+            error: sanitizeCliErrorMessage('ABORTED')
+          }
+        }
+
+        const agentsRaw = await execJsonInHeldSlot<{ agents?: RawAgent[]; truncated?: boolean }>(
+          ['agent', 'list', '--json'],
+          12000
+        )
+        const liveAgentsRes: CliFetchResult<RawAgent[]> = !agentsRaw.ok
+          ? { ok: false, data: [], degraded: true, code: agentsRaw.code, error: agentsRaw.error }
+          : {
+              ok: true,
+              data: (Array.isArray(agentsRaw.result?.agents) ? agentsRaw.result.agents : []).filter(
+                isLocalAgent
+              ),
+              ...(agentsRaw.result?.truncated
+                ? {
+                    truncated: true,
+                    degraded: true,
+                    error: '会话列表已被截断，当前视图可能不完整'
+                  }
+                : {})
+            }
+
+        const verified = params.verifyLiveAgents(liveAgentsRes)
+        if (!verified.ok) {
+          return {
+            ok: false,
+            status: 'failed',
+            rejectedByVerifier: true,
+            rejectCode: verified.code,
+            rejectMessage: verified.message,
+            error: verified.message
+          }
+        }
+
+        const ref = formatSessionRef(safeSid)
+        const sendRaw = await execJsonInHeldSlot(
+          ['agent', 'send', '--json', `--id=${ref}`, `--text=${safeBody}`],
+          20000,
+          { beforeSpawn: params.beforeSpawn }
+        )
+
+        if (!sendRaw.ok) {
+          if (sendRaw.code === 'PRECHECK_REJECTED') {
+            return {
+              ok: false,
+              status: 'failed',
+              code: 'PRECHECK_REJECTED',
+              error: sendRaw.error || '发送前状态复核未通过，已中止发送'
+            }
+          }
+          if (sendRaw.outcomeUnknown || sendRaw.code === 'OUTCOME_UNKNOWN') {
+            return {
+              ok: false,
+              status: 'outcome_unknown',
+              code: 'OUTCOME_UNKNOWN',
+              error: sanitizeCliErrorMessage('OUTCOME_UNKNOWN')
+            }
+          }
+          return {
+            ok: false,
+            status: 'failed',
+            code: sendRaw.code ?? 'REQUEST_FAILED',
+            error: sendRaw.error || sanitizeCliErrorMessage('REQUEST_FAILED')
+          }
+        }
+        return { ok: true, status: 'accepted' }
+      })
     },
 
     async readLatestReply(sessionId: string) {
@@ -987,6 +1350,351 @@ export function isComplexDecisionSet(decisions: DecisionGroup[]): boolean {
   return decisions.some((d) => Boolean(d.multi))
 }
 
+/**
+ * Returns true only when a multi-question approval has a question with no selectable options
+ * (so structured radio/checkbox selection cannot complete all questions inline).
+ */
+export function requiresManualDecisionReview(decisions: DecisionGroup[]): boolean {
+  if (decisions.length > 1) {
+    return decisions.some((d) => !Array.isArray(d.options) || d.options.length === 0)
+  }
+  return false
+}
+
+export interface VerifiedStructuredAnswer {
+  questionIndex: number
+  question: string
+  multi: boolean
+  selectedChoiceIndices: number[]
+  selectedChoiceLabels: string[]
+}
+
+export type DecisionValidationResult =
+  | {
+      ok: true
+      answerText: string
+      verifiedAnswers?: VerifiedStructuredAnswer[]
+    }
+  | {
+      ok: false
+      code: 'INVALID_INPUT' | 'INVALID_BINDING' | 'OPTION_MISMATCH' | 'MANUAL_REVIEW_REQUIRED'
+      message: string
+    }
+
+function isNonNegSafeIntLocal(val: unknown): val is number {
+  return typeof val === 'number' && Number.isSafeInteger(val) && val >= 0
+}
+
+/**
+ * Strictly validate an approval submission against a DecisionGroup[] (used both during live
+ * `showBotItem` verification and synchronously inside `beforeSpawn`).
+ * Never falls back to label-only fuzzy matching when indices are missing or mismatched.
+ */
+export function validateAndFormatDecisionSubmission(
+  decisions: DecisionGroup[],
+  input: {
+    questionIndex?: number
+    hasQuestions?: boolean
+    questionText?: string
+    multi?: boolean
+    choiceIndex?: number
+    choiceLabel?: string
+    answers?: QuestionSelection[]
+    customText?: string
+  }
+): DecisionValidationResult {
+  if (requiresManualDecisionReview(decisions)) {
+    return {
+      ok: false,
+      code: 'MANUAL_REVIEW_REQUIRED',
+      message: '该多题审批包含无预设选项的问题，请点击「原对话」完整作答'
+    }
+  }
+
+  const hasAnswers = input.answers !== undefined
+  const hasChoiceInput = input.choiceLabel !== undefined || input.choiceIndex !== undefined
+  const choice =
+    input.choiceLabel !== undefined ? validateMessageText(input.choiceLabel, 2000) : null
+  const custom = input.customText !== undefined ? validateMessageText(input.customText) : null
+
+  if (input.choiceLabel !== undefined && !choice) {
+    return { ok: false, code: 'INVALID_INPUT', message: '选项文本无效或包含非法字符' }
+  }
+  if (input.customText !== undefined && !custom) {
+    return { ok: false, code: 'INVALID_INPUT', message: '自定义回复无效或包含非法字符' }
+  }
+
+  // Structured multi-select / multi-question path
+  if (hasAnswers) {
+    if (!Array.isArray(input.answers) || input.answers.length === 0) {
+      return {
+        ok: false,
+        code: 'INVALID_BINDING',
+        message: '结构化审批缺少有效的题目选择数据'
+      }
+    }
+    if (decisions.length === 0) {
+      return {
+        ok: false,
+        code: 'OPTION_MISMATCH',
+        message: '最新审批事项不再包含预设决策选项，已取消发送并刷新列表'
+      }
+    }
+
+    const seenQuestions = new Set<number>()
+    const verified: VerifiedStructuredAnswer[] = []
+
+    for (const rawAns of input.answers) {
+      if (!rawAns || typeof rawAns !== 'object') {
+        return { ok: false, code: 'INVALID_BINDING', message: '审批选项条目格式无效' }
+      }
+      const qIdx = rawAns.questionIndex
+      if (!isNonNegSafeIntLocal(qIdx)) {
+        return { ok: false, code: 'INVALID_BINDING', message: '审批题目缺少有效的 questionIndex' }
+      }
+      if (seenQuestions.has(qIdx)) {
+        return { ok: false, code: 'INVALID_BINDING', message: '审批提交包含重复的题目索引' }
+      }
+      const reqQuestionText = validateMessageText(rawAns.questionText, 2000)
+      if (!reqQuestionText || typeof rawAns.multi !== 'boolean') {
+        return {
+          ok: false,
+          code: 'INVALID_BINDING',
+          message: '每道审批题目必须携带完整的 questionText 与 multi 绑定字段'
+        }
+      }
+      const group = decisions[qIdx]
+      if (!group) {
+        return {
+          ok: false,
+          code: 'OPTION_MISMATCH',
+          message: '审批题目索引与最新内容不匹配，已取消发送并刷新列表'
+        }
+      }
+      const isMulti = Boolean(group.multi)
+      if (group.question !== reqQuestionText || isMulti !== rawAns.multi) {
+        return {
+          ok: false,
+          code: 'OPTION_MISMATCH',
+          message: '审批题干或题型已变更，已取消发送并刷新列表'
+        }
+      }
+      seenQuestions.add(qIdx)
+
+      const indices = rawAns.selectedChoiceIndices
+      const labels = rawAns.selectedChoiceLabels
+      if (
+        !Array.isArray(indices) ||
+        !Array.isArray(labels) ||
+        indices.length === 0 ||
+        indices.length !== labels.length
+      ) {
+        return {
+          ok: false,
+          code: 'INVALID_BINDING',
+          message: '每道题必须携带成对且非空的 selectedChoiceIndices 与 selectedChoiceLabels'
+        }
+      }
+
+      if (!isMulti && indices.length !== 1) {
+        return {
+          ok: false,
+          code: 'OPTION_MISMATCH',
+          message: '单选题仅允许选择 1 项，与最新题型不匹配，已取消发送'
+        }
+      }
+
+      const seenChoices = new Set<number>()
+      const paired: Array<{ idx: number; label: string }> = []
+      for (let i = 0; i < indices.length; i += 1) {
+        const cIdx = indices[i]
+        const rawLabel = labels[i]
+        if (!isNonNegSafeIntLocal(cIdx)) {
+          return {
+            ok: false,
+            code: 'INVALID_BINDING',
+            message: '选项索引必须为非负整数'
+          }
+        }
+        const safeLabel = validateMessageText(rawLabel, 2000)
+        if (!safeLabel) {
+          return {
+            ok: false,
+            code: 'INVALID_INPUT',
+            message: '选项文本无效或包含非法字符'
+          }
+        }
+        if (seenChoices.has(cIdx)) {
+          return {
+            ok: false,
+            code: 'INVALID_BINDING',
+            message: '同一题目包含重复的选项索引'
+          }
+        }
+        const targetOption = group.options[cIdx]
+        if (!targetOption || targetOption.label !== safeLabel) {
+          return {
+            ok: false,
+            code: 'OPTION_MISMATCH',
+            message: '审批问题或选项索引与最新内容不匹配，已取消发送并刷新列表'
+          }
+        }
+        seenChoices.add(cIdx)
+        paired.push({ idx: cIdx, label: targetOption.label })
+      }
+
+      // Preserve original option order (matches Orca native multi-select formatting)
+      paired.sort((a, b) => a.idx - b.idx)
+      verified.push({
+        questionIndex: qIdx,
+        question: group.question,
+        multi: isMulti,
+        selectedChoiceIndices: paired.map((p) => p.idx),
+        selectedChoiceLabels: paired.map((p) => p.label)
+      })
+    }
+
+    if (seenQuestions.size !== decisions.length) {
+      return {
+        ok: false,
+        code: 'INVALID_BINDING',
+        message: '请完成全部审批题目后再提交'
+      }
+    }
+
+    verified.sort((a, b) => a.questionIndex - b.questionIndex)
+
+    // Match Orca native Needs-you reply format:
+    // - single-question single-select: `<label>`
+    // - single-question multi-select or multi-question: `<question> → <label1>, <label2>` per line
+    const lines = verified.map((v) => {
+      const joined = v.selectedChoiceLabels.join(', ')
+      if (decisions.length === 1 && !v.multi && v.selectedChoiceLabels.length === 1) {
+        return joined
+      }
+      return `${v.question} → ${joined}`
+    })
+    const formatted = lines.join('\n')
+    const answerText = custom ? `${formatted}\n\n${custom}` : formatted
+    return { ok: true, answerText, verifiedAnswers: verified }
+  }
+
+  // Legacy single-question single-select or single-question customText path
+  if (decisions.length > 1) {
+    return {
+      ok: false,
+      code: 'INVALID_BINDING',
+      message: '多题审批必须通过结构化 answers 完整作答全部题目'
+    }
+  }
+
+  if (!isNonNegSafeIntLocal(input.questionIndex)) {
+    return {
+      ok: false,
+      code: 'INVALID_BINDING',
+      message: '审批请求缺少必需的 questionIndex 绑定字段'
+    }
+  }
+
+  if (hasChoiceInput || !custom) {
+    const reqQuestionText = validateMessageText(input.questionText, 2000)
+    if (
+      !isNonNegSafeIntLocal(input.choiceIndex) ||
+      !choice ||
+      !reqQuestionText ||
+      typeof input.multi !== 'boolean'
+    ) {
+      return {
+        ok: false,
+        code: 'INVALID_BINDING',
+        message: '单选审批必须携带完整的题干、题型、选项索引与选项文案'
+      }
+    }
+    const targetGroup = decisions[input.questionIndex]
+    if (!targetGroup) {
+      return {
+        ok: false,
+        code: 'OPTION_MISMATCH',
+        message: '审批问题索引与最新内容不匹配，已取消发送并刷新列表'
+      }
+    }
+    const isMulti = Boolean(targetGroup.multi)
+    if (targetGroup.question !== reqQuestionText || isMulti !== input.multi) {
+      return {
+        ok: false,
+        code: 'OPTION_MISMATCH',
+        message: '审批题干或题型已变更，已取消发送并刷新列表'
+      }
+    }
+    if (isMulti) {
+      return {
+        ok: false,
+        code: 'OPTION_MISMATCH',
+        message: '该题为多选题，必须通过多选 answers 完整提交'
+      }
+    }
+    const targetOption = targetGroup.options[input.choiceIndex]
+    if (!targetOption || targetOption.label !== choice) {
+      return {
+        ok: false,
+        code: 'OPTION_MISMATCH',
+        message: '审批问题或选项索引与最新内容不匹配，已取消发送并刷新列表'
+      }
+    }
+    const answerText = custom ? `${choice}\n\n${custom}` : choice
+    return { ok: true, answerText }
+  }
+
+  // Standalone customText on 0-decision or single-question (single or multi) item
+  const reqHasQuestionBinding =
+    input.hasQuestions === true ||
+    input.questionText !== undefined ||
+    input.multi !== undefined
+
+  if (decisions.length === 0) {
+    if (reqHasQuestionBinding) {
+      return {
+        ok: false,
+        code: 'OPTION_MISMATCH',
+        message: '审批事项已变更为无预设题目状态，已取消发送并刷新列表'
+      }
+    }
+    return { ok: true, answerText: custom }
+  }
+
+  if (input.hasQuestions === false) {
+    return {
+      ok: false,
+      code: 'OPTION_MISMATCH',
+      message: '审批事项已新增预设决策题目，已取消发送并刷新列表'
+    }
+  }
+  const targetGroup = decisions[input.questionIndex]
+  if (!targetGroup) {
+    return {
+      ok: false,
+      code: 'OPTION_MISMATCH',
+      message: '审批问题索引无效，已取消发送并刷新列表'
+    }
+  }
+  const reqQuestionText = validateMessageText(input.questionText, 2000)
+  if (!reqQuestionText || typeof input.multi !== 'boolean') {
+    return {
+      ok: false,
+      code: 'INVALID_BINDING',
+      message: '自定义回复缺少必需的 questionText 或 multi 绑定字段'
+    }
+  }
+  if (targetGroup.question !== reqQuestionText || Boolean(targetGroup.multi) !== input.multi) {
+    return {
+      ok: false,
+      code: 'OPTION_MISMATCH',
+      message: '审批题干或题型已变更，已取消发送并刷新列表'
+    }
+  }
+  return { ok: true, answerText: custom }
+}
+
 export function buildBotItemVersionKey(item: RawBotItem): string {
   const ver = typeof item.version === 'number' && Number.isSafeInteger(item.version) ? item.version : 0
   const qEv = item.question?.eventId?.trim() || ''
@@ -1033,6 +1741,7 @@ export interface SnapshotInput {
   bots: RawBot[]
   botItemsByBot: Map<string, RawBotItem[]>
   botChatsByBot: Map<string, RawBotChat[]>
+  botWorkByBot?: Map<string, RawBotWorkItem[]>
   agents: RawAgent[]
   workspaces: RawWorkspace[]
   focusedWorkspaceId?: string | null
@@ -1042,6 +1751,27 @@ export interface SnapshotInput {
   seedRecentHours: number
   now: number
   degraded?: boolean
+}
+
+interface ActiveWorkerEntry {
+  dispatchId?: string
+  sessionId?: string
+  title?: string
+  agent?: string
+  workspace?: string
+  startedAt: number
+}
+
+function formatActiveWorkersStatus(workers: ActiveWorkerEntry[]): string {
+  const firstTitle = workers
+    .map((w) => (w.title ? cleanSummaryText(w.title, 72) : ''))
+    .find(Boolean)
+  if (workers.length <= 1) {
+    return firstTitle ? `1 个 Worker 运行中：${firstTitle}` : '1 个 Worker 运行中'
+  }
+  return firstTitle
+    ? `${workers.length} 个 Worker 运行中：${firstTitle} 等`
+    : `${workers.length} 个 Worker 运行中`
 }
 
 export interface SnapshotBuildResult {
@@ -1055,6 +1785,7 @@ export function buildTriageSnapshot(input: SnapshotInput): SnapshotBuildResult {
     bots,
     botItemsByBot,
     botChatsByBot,
+    botWorkByBot = new Map<string, RawBotWorkItem[]>(),
     agents,
     workspaces,
     focusedWorkspaceId,
@@ -1104,14 +1835,179 @@ export function buildTriageSnapshot(input: SnapshotInput): SnapshotBuildResult {
   }
 
   const botChatBySession = new Map<string, { meta: ResolvedBotMeta; chat: RawBotChat }>()
+  const botChatsByKeyAndTitle = new Map<string, Map<string, RawBotChat[]>>()
   for (const [mapKey, chats] of botChatsByBot.entries()) {
     const meta = resolveBotMetaForMapKey(mapKey)
     if (!meta) continue
+    let titleMap = botChatsByKeyAndTitle.get(meta.botKey)
+    if (!titleMap) {
+      titleMap = new Map()
+      botChatsByKeyAndTitle.set(meta.botKey, titleMap)
+    }
     for (const chat of chats) {
       const bare = bareSessionId(chat.id)
       if (bare) {
         botChatBySession.set(bare, { meta, chat })
       }
+      const normTitle = (chat.title ?? '').trim()
+      if (normTitle) {
+        const list = titleMap.get(normTitle) ?? []
+        list.push(chat)
+        titleMap.set(normTitle, list)
+      }
+    }
+  }
+
+  // Pre-pass: collect every `dispatchId` that has settled or reached a terminal state in EITHER
+  // `bot item list` links OR `bot work list`, so a stale `working` row in the other source can
+  // NEVER resurrect an already-finished dispatch as active.
+  const settledDispatchIds = new Set<string>()
+  for (const [mapKey, items] of botItemsByBot.entries()) {
+    const meta = resolveBotMetaForMapKey(mapKey)
+    if (!meta) continue
+    for (const item of items) {
+      if (!Array.isArray(item.links)) continue
+      for (const link of item.links) {
+        if (!link || link.kind !== 'dispatch') continue
+        const ref = link.ref?.trim()
+        if (!ref) continue
+        if (
+          (typeof link.settledAt === 'number' && link.settledAt > 0) ||
+          isTerminalWorkerState(link.state)
+        ) {
+          settledDispatchIds.add(ref)
+        }
+      }
+    }
+  }
+  for (const [mapKey, workItems] of botWorkByBot.entries()) {
+    const meta = resolveBotMetaForMapKey(mapKey)
+    if (!meta) continue
+    for (const w of workItems) {
+      if (!w) continue
+      const did = w.dispatchId?.trim()
+      if (did && isTerminalWorkerState(w.state)) {
+        settledDispatchIds.add(did)
+      }
+    }
+  }
+
+  // Collect active workers per parent chat session from BOTH:
+  // 1) `bot item list` dispatch links (authoritative exact chat.id UUID)
+  // 2) `bot work list` active items (catches itemless/ad-hoc worker dispatches via source.chatId or unambiguous unique source.title)
+  // Enforces unique `dispatchId` ownership: a given `dispatchId` belongs to at most ONE chat.
+  const activeWorkersBySession = new Map<string, ActiveWorkerEntry[]>()
+  const dispatchOwnerById = new Map<string, string>()
+
+  const addActiveWorker = (sessionId: string, entry: ActiveWorkerEntry) => {
+    const bare = bareSessionId(sessionId)
+    if (!bare) return
+    if (entry.dispatchId) {
+      if (settledDispatchIds.has(entry.dispatchId)) return
+      const existingOwner = dispatchOwnerById.get(entry.dispatchId)
+      if (existingOwner && existingOwner !== bare) {
+        return
+      }
+      dispatchOwnerById.set(entry.dispatchId, bare)
+    }
+
+    const list = activeWorkersBySession.get(bare) ?? []
+    const existing = list.find((prev) => {
+      if (entry.dispatchId && prev.dispatchId && entry.dispatchId === prev.dispatchId) {
+        return true
+      }
+      if (
+        entry.title &&
+        prev.title &&
+        entry.title === prev.title &&
+        entry.startedAt > 0 &&
+        prev.startedAt === entry.startedAt
+      ) {
+        return true
+      }
+      return false
+    })
+    if (existing) {
+      if (!existing.title && entry.title) existing.title = entry.title
+      if (!existing.workspace && entry.workspace) existing.workspace = entry.workspace
+      if (!existing.agent && entry.agent) existing.agent = entry.agent
+      if (!existing.sessionId && entry.sessionId) existing.sessionId = entry.sessionId
+      if (entry.startedAt > existing.startedAt) existing.startedAt = entry.startedAt
+    } else {
+      list.push(entry)
+      activeWorkersBySession.set(bare, list)
+    }
+  }
+
+  for (const [mapKey, items] of botItemsByBot.entries()) {
+    const meta = resolveBotMetaForMapKey(mapKey)
+    if (!meta) continue
+    for (const item of items) {
+      const chatId = bareSessionId(item.chat?.id)
+      if (!chatId || !Array.isArray(item.links)) continue
+      for (const link of item.links) {
+        if (!link || link.kind !== 'dispatch') continue
+        const ref = link.ref?.trim() || undefined
+        if (ref && settledDispatchIds.has(ref)) continue
+        if (typeof link.settledAt === 'number' && link.settledAt > 0) continue
+        if (!isActiveWorkerState(link.state)) continue
+        const startedAt =
+          typeof link.startedAt === 'number' && Number.isFinite(link.startedAt) && link.startedAt > 0
+            ? link.startedAt
+            : item.lastActivityAt || item.updatedAt || now
+        addActiveWorker(chatId, {
+          dispatchId: ref,
+          title: link.title?.trim() || undefined,
+          agent: formatAgentLabel(link.agent),
+          startedAt
+        })
+      }
+    }
+  }
+
+  for (const [mapKey, workItems] of botWorkByBot.entries()) {
+    const meta = resolveBotMetaForMapKey(mapKey)
+    if (!meta) continue
+    const titleMap = botChatsByKeyAndTitle.get(meta.botKey)
+    for (const w of workItems) {
+      if (!w || !isActiveWorkerState(w.state)) continue
+      const dispatchId = w.dispatchId?.trim() || undefined
+      if (dispatchId && settledDispatchIds.has(dispatchId)) continue
+
+      // 1. If this dispatchId already has an authoritative owner from `bot item list`, reuse it
+      //    (merges workspace/title metadata without ever double-claiming another chat).
+      let chatId = dispatchId ? dispatchOwnerById.get(dispatchId) ?? '' : ''
+
+      // 2. Otherwise prefer explicit `source.chatId`.
+      if (!chatId) {
+        chatId = bareSessionId(w.source?.chatId)
+      }
+
+      // 3. Fallback to `source.title` ONLY when unambiguous within this bot
+      //    (exactly 1 matching chat, or exactly 1 non-closed chat when duplicates exist).
+      if (!chatId && w.source?.title && titleMap) {
+        const candidates = titleMap.get(w.source.title.trim()) ?? []
+        if (candidates.length === 1) {
+          chatId = bareSessionId(candidates[0].id)
+        } else if (candidates.length > 1) {
+          const openCandidates = candidates.filter((c) => !c.closed)
+          if (openCandidates.length === 1) {
+            chatId = bareSessionId(openCandidates[0].id)
+          }
+        }
+      }
+      if (!chatId) continue
+      const startedAt =
+        typeof w.startedAt === 'number' && Number.isFinite(w.startedAt) && w.startedAt > 0
+          ? w.startedAt
+          : now
+      addActiveWorker(chatId, {
+        dispatchId,
+        title: w.title?.trim() || undefined,
+        agent: formatAgentLabel(w.agent),
+        workspace: w.workspace?.trim() || undefined,
+        startedAt
+      })
     }
   }
 
@@ -1188,7 +2084,7 @@ export function buildTriageSnapshot(input: SnapshotInput): SnapshotBuildResult {
       const rawFull = (item.question?.text || item.description || rawContext).trim()
       const hasFullContext = rawFull.length > context.length + 20 || rawFull.includes('\n')
       const decisions = parseDecisions(item)
-      const requiresManualReview = isComplexDecisionSet(decisions)
+      const requiresManualReview = !chatId || requiresManualDecisionReview(decisions)
       const links = parseLinks(item)
       const chatTitle = item.chat?.title?.trim() || undefined
       const waitingSince = item.lastActivityAt || item.updatedAt || item.createdAt || now
@@ -1220,7 +2116,7 @@ export function buildTriageSnapshot(input: SnapshotInput): SnapshotBuildResult {
         hasFullContext,
         decisions,
         requiresManualReview,
-        canQuickReply: Boolean(chatId) && !requiresManualReview,
+        canQuickReply: Boolean(chatId) && decisions.length <= 1,
         links,
         waitingSince,
         seen: isReviewSeen(nextState, id, versionKey)
@@ -1231,6 +2127,20 @@ export function buildTriageSnapshot(input: SnapshotInput): SnapshotBuildResult {
 
   // 2. Collect Live Local Agents across Bots & Workspaces
   const seededArchiveAdditions: Record<string, TriagePersistedState['archived'][string]> = {}
+  const runningSessionIds = new Set<string>()
+  const representedChildWorkers: ActiveWorkerEntry[] = []
+  interface DeferredWorkingAgent {
+    agent: RawAgent
+    sid: string
+    kind: 'chat' | 'terminal'
+    realTitle: string
+    sourceName: string
+    wsKey: string
+    agentLabel?: string
+    rawReply: string
+    updatedAt: number
+  }
+  const deferredWorkingWorkspaceAgents: DeferredWorkingAgent[] = []
 
   for (const agent of localAgents) {
     const sid = bareSessionId(agent.orcaSessionId)
@@ -1261,6 +2171,7 @@ export function buildTriageSnapshot(input: SnapshotInput): SnapshotBuildResult {
     })
 
     const stateStr = (agent.state || agent.mainAgentState || 'done').toLowerCase()
+    const activeWorkers = activeWorkersBySession.get(sid) ?? []
 
     // 2a. Blocked / Waiting workspace agents -> Needs you
     if (stateStr === 'blocked' || stateStr === 'waiting') {
@@ -1310,6 +2221,54 @@ export function buildTriageSnapshot(input: SnapshotInput): SnapshotBuildResult {
 
     // 2b. Working agents -> Running
     if (stateStr === 'working') {
+      if (!isBot) {
+        deferredWorkingWorkspaceAgents.push({
+          agent,
+          sid,
+          kind,
+          realTitle,
+          sourceName,
+          wsKey,
+          agentLabel,
+          rawReply,
+          updatedAt
+        })
+        continue
+      }
+      const workerStatus =
+        activeWorkers.length > 0
+          ? formatActiveWorkersStatus(activeWorkers)
+          : cleanSummaryText(rawReply, 90) || '正在处理中…'
+      running.push({
+        id: `session:${sid}`,
+        sessionId: sid,
+        kind,
+        title: realTitle,
+        sourceName,
+        sourceKind: 'bot',
+        botId: matchedMeta?.bot.id,
+        botName: matchedMeta?.bot.name.trim(),
+        workspaceId: agent.worktreeId ?? undefined,
+        workspaceKey: wsKey,
+        agent: agentLabel,
+        terminalId: agent.terminalId ?? undefined,
+        paneKey: agent.paneKey ?? undefined,
+        statusText: workerStatus,
+        ...(activeWorkers.length > 0 ? { activeWorkerCount: activeWorkers.length } : {}),
+        startedAt: updatedAt
+      })
+      touchWs(wsKey, sourceName, 'bot', { running: 1 })
+      runningSessionIds.add(sid)
+      if (activeWorkers.length > 0) {
+        representedChildWorkers.push(...activeWorkers)
+      }
+      continue
+    }
+
+    // 2c. Coordinator/Bot chat is idle/done, but still owns >= 1 active child worker -> Running (NEVER To Review)
+    if (activeWorkers.length > 0) {
+      if (activeApprovalSessions.has(sid)) continue
+      const latestWorkerStart = activeWorkers.reduce((acc, w) => Math.max(acc, w.startedAt), 0)
       running.push({
         id: `session:${sid}`,
         sessionId: sid,
@@ -1324,14 +2283,17 @@ export function buildTriageSnapshot(input: SnapshotInput): SnapshotBuildResult {
         agent: agentLabel,
         terminalId: agent.terminalId ?? undefined,
         paneKey: agent.paneKey ?? undefined,
-        statusText: cleanSummaryText(rawReply, 90) || '正在处理中…',
-        startedAt: updatedAt
+        statusText: formatActiveWorkersStatus(activeWorkers),
+        activeWorkerCount: activeWorkers.length,
+        startedAt: latestWorkerStart > 0 ? latestWorkerStart : updatedAt
       })
       touchWs(wsKey, sourceName, isBot ? 'bot' : 'workspace', { running: 1 })
+      runningSessionIds.add(sid)
+      representedChildWorkers.push(...activeWorkers)
       continue
     }
 
-    // 2c. Done agents -> To Review
+    // 2d. Done agents without active workers -> To Review
     if (activeApprovalSessions.has(sid)) continue
     const summary = cleanSummaryText(rawReply, 220)
     if (!summary) continue
@@ -1406,6 +2368,97 @@ export function buildTriageSnapshot(input: SnapshotInput): SnapshotBuildResult {
     touchWs(wsKey, sourceName, isBot ? 'bot' : 'workspace', { pending: 1 })
   }
 
+  // Fallback: bot chats with active workers that were not returned in `orca agent list`
+  for (const [sid, activeWorkers] of activeWorkersBySession.entries()) {
+    if (activeWorkers.length === 0) continue
+    if (runningSessionIds.has(sid) || activeApprovalSessions.has(sid)) continue
+    const botChatInfo = botChatBySession.get(sid)
+    if (!botChatInfo) continue
+    const { meta, chat } = botChatInfo
+    const botName = meta.bot.name.trim()
+    const realTitle = resolveConversationTitle({
+      botChatTitle: chat.title,
+      sourceName: botName,
+      isHomeChat: chat.home,
+      lastAssistantMessage: chat.lastSaid,
+      lastAsked: chat.lastAsked
+    })
+    const latestWorkerStart = activeWorkers.reduce((acc, w) => Math.max(acc, w.startedAt), 0)
+    running.push({
+      id: `session:${sid}`,
+      sessionId: sid,
+      kind: 'chat',
+      title: realTitle,
+      sourceName: botName,
+      sourceKind: 'bot',
+      botId: meta.bot.id,
+      botName,
+      workspaceKey: meta.wsKey,
+      agent: formatAgentLabel(meta.bot.agent),
+      statusText: formatActiveWorkersStatus(activeWorkers),
+      activeWorkerCount: activeWorkers.length,
+      startedAt: latestWorkerStart > 0 ? latestWorkerStart : chat.lastActivityAt || now
+    })
+    touchWs(meta.wsKey, botName, 'bot', { running: 1 })
+    runningSessionIds.add(sid)
+    representedChildWorkers.push(...activeWorkers)
+  }
+
+  // Emit standalone working workspace agents, skipping ONLY child workers that have an explicit
+  // session ID match OR both exact title AND non-empty workspace/worktree match (never swallow
+  // standalone workspace terminals/sessions by title alone when workspace is missing).
+  const workspaceMatchesWorker = (
+    workerWs: string,
+    agentWs: string,
+    agentWorktreeId: string
+  ): boolean => {
+    if (!workerWs) return false
+    if (agentWs && agentWs === workerWs) return true
+    if (agentWorktreeId) {
+      if (agentWorktreeId === workerWs) return true
+      const normalized = agentWorktreeId.replace(/\\/g, '/')
+      if (normalized.endsWith(`/${workerWs}`)) return true
+    }
+    return false
+  }
+
+  for (const entry of deferredWorkingWorkspaceAgents) {
+    const agentTitle = (entry.agent.title ?? '').trim()
+    const agentWorkspace = (entry.agent.workspace ?? '').trim()
+    const agentWorktreeId = (entry.agent.worktreeId ?? '').trim()
+    const collapsedIntoParent = representedChildWorkers.some((w) => {
+      if (w.sessionId && bareSessionId(w.sessionId) === entry.sid) {
+        return true
+      }
+      if (entry.kind === 'terminal') {
+        return false
+      }
+      const wTitle = (w.title ?? '').trim()
+      const wWorkspace = (w.workspace ?? '').trim()
+      if (!agentTitle || !wTitle || wTitle !== agentTitle) return false
+      if (!wWorkspace) return false
+      return workspaceMatchesWorker(wWorkspace, agentWorkspace, agentWorktreeId)
+    })
+    if (collapsedIntoParent) continue
+
+    running.push({
+      id: `session:${entry.sid}`,
+      sessionId: entry.sid,
+      kind: entry.kind,
+      title: entry.realTitle,
+      sourceName: entry.sourceName,
+      sourceKind: 'workspace',
+      workspaceId: entry.agent.worktreeId ?? undefined,
+      workspaceKey: entry.wsKey,
+      agent: entry.agentLabel,
+      terminalId: entry.agent.terminalId ?? undefined,
+      paneKey: entry.agent.paneKey ?? undefined,
+      statusText: cleanSummaryText(entry.rawReply, 90) || '正在处理中…',
+      startedAt: entry.updatedAt
+    })
+    touchWs(entry.wsKey, entry.sourceName, 'workspace', { running: 1 })
+  }
+
   if (isFirstSeed) {
     nextState = {
       ...nextState,
@@ -1478,6 +2531,7 @@ export interface LiveDataResult {
   bots: RawBot[]
   botItemsByBot: Map<string, RawBotItem[]>
   botChatsByBot: Map<string, RawBotChat[]>
+  botWorkByBot: Map<string, RawBotWorkItem[]>
   agents: RawAgent[]
   failedBotKeys: string[]
   botsOk: boolean
@@ -1496,6 +2550,7 @@ export async function fetchLiveData(
     bots?: RawBot[]
     botItemsByBot?: Map<string, RawBotItem[]>
     botChatsByBot?: Map<string, RawBotChat[]>
+    botWorkByBot?: Map<string, RawBotWorkItem[]>
     agents?: RawAgent[]
   }
 ): Promise<LiveDataResult> {
@@ -1507,6 +2562,7 @@ export async function fetchLiveData(
       bots: previous?.bots ?? [],
       botItemsByBot: previous?.botItemsByBot ?? new Map(),
       botChatsByBot: previous?.botChatsByBot ?? new Map(),
+      botWorkByBot: previous?.botWorkByBot ?? new Map(),
       agents: previous?.agents ?? [],
       failedBotKeys: [],
       botsOk: false,
@@ -1522,6 +2578,7 @@ export async function fetchLiveData(
 
   const botItemsByBot = new Map<string, RawBotItem[]>()
   const botChatsByBot = new Map<string, RawBotChat[]>()
+  const botWorkByBot = new Map<string, RawBotWorkItem[]>()
   const failedBotKeys: string[] = []
   let anyIncomplete = Boolean(botsRes.degraded || agentsRes.degraded)
   let firstWarning =
@@ -1532,9 +2589,12 @@ export async function fetchLiveData(
 
   await mapWithConcurrency(bots, 4, async (bot) => {
     const botKey = makeBotKey(bot)
-    const [itemsRes, chatsRes] = await Promise.all([
+    const [itemsRes, chatsRes, workRes] = await Promise.all([
       cli.listBotItems(bot.name),
-      cli.listBotChats(bot.name)
+      cli.listBotChats(bot.name),
+      cli.listBotWork
+        ? cli.listBotWork(bot.name)
+        : Promise.resolve<CliFetchResult<RawBotWorkItem[]>>({ ok: true, data: [] })
     ])
 
     if (itemsRes.ok) {
@@ -1566,6 +2626,19 @@ export async function fetchLiveData(
       if (!firstWarning) firstWarning = chatsRes.error
       botChatsByBot.set(botKey, previous?.botChatsByBot?.get(botKey) ?? [])
     }
+
+    if (workRes.ok) {
+      botWorkByBot.set(botKey, workRes.data)
+      if (workRes.degraded) {
+        anyIncomplete = true
+        if (!firstWarning) firstWarning = workRes.error
+      }
+    } else {
+      failedBotKeys.push(`work:${botKey}`)
+      anyIncomplete = true
+      if (!firstWarning) firstWarning = workRes.error
+      botWorkByBot.set(botKey, previous?.botWorkByBot?.get(botKey) ?? [])
+    }
   })
 
   const degraded = !botsRes.ok || !agentsRes.ok || anyIncomplete || failedBotKeys.length > 0
@@ -1577,6 +2650,7 @@ export async function fetchLiveData(
     bots,
     botItemsByBot,
     botChatsByBot,
+    botWorkByBot,
     agents,
     failedBotKeys,
     botsOk: botsRes.ok,

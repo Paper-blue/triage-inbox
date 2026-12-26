@@ -6,14 +6,18 @@ import {
   buildTriageSnapshot,
   createOrcaCliClient,
   fetchLiveData,
-  isComplexDecisionSet,
   isNeedsYouStatus,
   parseDecisions,
+  requiresManualDecisionReview,
+  validateAndFormatDecisionSubmission,
   validateMessageText,
   validateSafeId,
+  type CliFetchResult,
   type LiveDataResult,
   type OrcaCliClient,
-  type RawWorkspace
+  type RawAgent,
+  type RawWorkspace,
+  type ShowBotItemResult
 } from './collector'
 import {
   CACHE_KEY,
@@ -132,8 +136,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}):
   let stateRevision = 0
   let lastSnapshot: TriageSnapshot | null = null
   let lastGoodSnapshot: TriageSnapshot | null = null
-  let lastGoodLive: Pick<LiveDataResult, 'bots' | 'botItemsByBot' | 'botChatsByBot' | 'agents'> | null =
-    null
+  let lastGoodLive: Pick<
+    LiveDataResult,
+    'bots' | 'botItemsByBot' | 'botChatsByBot' | 'botWorkByBot' | 'agents'
+  > | null = null
   let inFlightRefresh: Promise<TriageSnapshot> | null = null
   let needsFollowUpRefresh = false
   let disposed = false
@@ -338,6 +344,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}):
             bots: lastGoodLive?.bots ?? [],
             botItemsByBot: lastGoodLive?.botItemsByBot ?? new Map(),
             botChatsByBot: lastGoodLive?.botChatsByBot ?? new Map(),
+            botWorkByBot: lastGoodLive?.botWorkByBot ?? new Map(),
             agents: lastGoodLive?.agents ?? [],
             failedBotKeys: [],
             botsOk: false,
@@ -369,6 +376,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}):
             bots: live.bots,
             botItemsByBot: live.botItemsByBot,
             botChatsByBot: live.botChatsByBot,
+            botWorkByBot: live.botWorkByBot,
             agents: live.agents,
             workspaces,
             focusedWorkspaceId,
@@ -393,6 +401,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}):
               bots: live.bots,
               botItemsByBot: live.botItemsByBot,
               botChatsByBot: live.botChatsByBot,
+              botWorkByBot: live.botWorkByBot,
               agents: live.agents
             }
             lastGoodSnapshot = toPlainJson(capSnapshotForStorage(finalSnapshot, MAX_STORAGE_BYTES))
@@ -570,50 +579,88 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}):
             }
           }
 
-          const hasChoiceInput =
-            input.choiceLabel !== undefined || input.choiceIndex !== undefined
-          const choice =
-            input.choiceLabel !== undefined ? validateMessageText(input.choiceLabel, 2000) : null
-          const custom =
-            input.customText !== undefined ? validateMessageText(input.customText) : null
+          // Synchronous pre-dispatch / pre-spawn re-verification against the CURRENT latest `lastSnapshot`
+          // Executed right before enqueuing AND again inside `beforeSpawn` after live verification
+          // within the held CLI semaphore slot right before `execFile`.
+          const verifyDispatchState = (): { code: string; message: string } | null => {
+            if (context?.signal?.aborted) {
+              return { code: 'ABORTED', message: '请求已取消' }
+            }
+            const latestSnap = lastSnapshot
+            if (!latestSnap || latestSnap.stale) {
+              return {
+                code: 'SNAPSHOT_STALE',
+                message: '核验期间数据已进入降级模式，已阻止发送'
+              }
+            }
+            const latestItem = latestSnap.approvals.find((a) => a.id === item.id)
+            if (
+              !latestItem ||
+              latestItem.kind !== item.kind ||
+              latestItem.versionKey !== item.versionKey ||
+              latestItem.sessionId !== item.sessionId ||
+              latestItem.botName !== item.botName ||
+              latestItem.botId !== item.botId ||
+              latestItem.itemUid !== item.itemUid ||
+              latestItem.itemNumber !== item.itemNumber ||
+              latestItem.requiresManualReview ||
+              (latestItem.kind === 'agent_blocked' && latestItem.canQuickReply === false)
+            ) {
+              return {
+                code: 'ITEM_CHANGED',
+                message: '审批期间事项已更新、移除或变为不可直交状态，已中止发送，请重新核对'
+              }
+            }
+            if (latestItem.kind === 'bot_item') {
+              const recheck = validateAndFormatDecisionSubmission(latestItem.decisions, input)
+              if (!recheck.ok) {
+                return {
+                  code: 'ITEM_CHANGED',
+                  message: '审批期间题目、题型或选项已变化，已中止发送，请重新核对'
+                }
+              }
+            }
+            if (isApprovalAnswered(state, item.id, item.versionKey, nowFn())) {
+              return {
+                code: 'ALREADY_ANSWERED',
+                message: '该审批版本已提交，请勿重复操作'
+              }
+            }
+            return null
+          }
 
-          if (input.choiceLabel !== undefined && !choice) {
-            return { ok: false, code: 'INVALID_INPUT', message: '选项文本无效或包含非法字符' }
-          }
-          if (input.customText !== undefined && !custom) {
-            return { ok: false, code: 'INVALID_INPUT', message: '自定义回复无效或包含非法字符' }
-          }
-
-          const answerText = choice && custom ? `${choice}\n\n${custom}` : custom || choice || ''
-          if (!answerText) {
-            return { ok: false, code: 'INVALID_INPUT', message: '请选择一个选项或输入回复内容' }
-          }
+          let answerText = ''
+          let sent:
+            | {
+                ok: boolean
+                status: 'accepted' | 'outcome_unknown' | 'failed'
+                code?: string
+                error?: string
+                rejectedByVerifier?: boolean
+                rejectCode?: string
+                rejectMessage?: string
+              }
+            | null = null
+          let preSpawnFailure: { code: string; message: string } | null = null
 
           if (item.kind === 'bot_item') {
-            // 1. Complex approvals (multi-question / multi-select) reject ALL direct submissions including customText!
-            if (item.requiresManualReview || isComplexDecisionSet(item.decisions)) {
+            // 1. Reject items that cannot be submitted inline (e.g. missing chat or empty-option multi-question)
+            if (item.requiresManualReview || requiresManualDecisionReview(item.decisions)) {
               return {
                 ok: false,
                 code: 'MANUAL_REVIEW_REQUIRED',
-                message: '该事项包含多题或多选决策，禁止快捷或自定义直发，请点击「原对话」完整作答'
+                message: '该审批事项无法在面板直接提交，请点击「原对话」完整作答'
               }
             }
 
-            // 2. Enforce mandatory strict binding fields on bot_item approvals
+            // 2. Enforce mandatory strict top-level binding fields on bot_item approvals
             const reqUid = validateSafeId(input.itemUid)
             const hasNum = isNonNegSafeInt(input.itemNumber)
             const reqBotName = validateSafeId(input.botName)
             const reqEventId = validateSafeId(input.expectedEventId)
             const hasVersion = isNonNegSafeInt(input.expectedVersion)
-            const hasQuestionIndex = isNonNegSafeInt(input.questionIndex)
 
-            if (
-              (!reqUid && !hasNum) ||
-              !reqBotName ||
-              !reqEventId ||
-              !hasVersion ||
-              !hasQuestionIndex
-            ) {
+            if ((!reqUid && !hasNum) || !reqBotName || !reqEventId || !hasVersion) {
               return {
                 ok: false,
                 code: 'INVALID_BINDING',
@@ -621,18 +668,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}):
               }
             }
 
-            // Option approval MUST carry BOTH choiceIndex AND choiceLabel (never fall back to text-only match)
-            if (hasChoiceInput || !custom) {
-              if (!isNonNegSafeInt(input.choiceIndex) || !choice) {
-                return {
-                  ok: false,
-                  code: 'INVALID_BINDING',
-                  message: '单选审批必须携带完整的选项索引与选项文案'
-                }
+            // Validate submission structure (including questionText, multi, indices, labels) against snapshot first
+            const snapshotValidation = validateAndFormatDecisionSubmission(item.decisions, input)
+            if (!snapshotValidation.ok) {
+              if (snapshotValidation.code === 'OPTION_MISMATCH') {
+                void triggerPostMutationRefresh()
+              }
+              return {
+                ok: false,
+                code: snapshotValidation.code,
+                message: snapshotValidation.message
               }
             }
 
-            // Match against current snapshot item first
+            // Match top-level metadata against current snapshot item first
             if (
               (item.itemUid && reqUid !== item.itemUid) ||
               (item.itemNumber !== undefined && hasNum && input.itemNumber !== item.itemNumber) ||
@@ -657,101 +706,157 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}):
               }
             }
 
-            // 3. Live `showBotItem` re-verification right before sending
-            const liveRes = await cli.showBotItem(item.itemUid)
-            if (context?.signal?.aborted) {
-              return { ok: false, code: 'ABORTED', message: '请求已取消' }
-            }
-            if (!liveRes.ok || !liveRes.item || liveRes.degraded || liveRes.partial) {
-              void triggerPostMutationRefresh()
-              return {
-                ok: false,
-                code: 'VERIFY_FAILED',
-                message: '无法实时核对审批状态或核验结果降级，已阻止发送并刷新列表'
-              }
-            }
-
-            const liveItem = liveRes.item
-            const liveSnoozed =
-              typeof liveItem.snoozedUntil === 'number' && liveItem.snoozedUntil > nowFn()
-            const liveUid = validateSafeId(liveItem.uid)
-            const liveChatId = bareSessionId(liveItem.chat?.id)
-            const liveOwnerName = validateSafeId(liveItem.owner?.name)
-            const liveOwnerBotId = validateSafeId(liveItem.owner?.botId)
-            const liveVersionValid = isNonNegSafeInt(liveItem.version)
-            const liveQuestionEventId = validateSafeId(
-              liveItem.question?.eventId || liveItem.lastEventId
-            )
-            const liveLastEventId = validateSafeId(liveItem.lastEventId)
-
-            const ownerMatches =
-              Boolean(liveOwnerName && liveOwnerName === reqBotName) &&
-              (!item.botId || !liveOwnerBotId || liveOwnerBotId === item.botId)
-
-            const lastEventMatches =
-              input.expectedLastEventId !== undefined
-                ? Boolean(liveLastEventId && liveLastEventId === input.expectedLastEventId)
-                : item.lastEventId
-                  ? Boolean(liveLastEventId && liveLastEventId === item.lastEventId)
-                  : true
-
-            if (
-              !isNeedsYouStatus(liveItem.status) ||
-              liveSnoozed ||
-              !liveUid ||
-              liveUid !== item.itemUid ||
-              !isNonNegSafeInt(liveItem.number) ||
-              (item.itemNumber !== undefined && liveItem.number !== item.itemNumber) ||
-              !ownerMatches ||
-              !liveChatId ||
-              liveChatId !== item.sessionId ||
-              !liveVersionValid ||
-              liveItem.version !== input.expectedVersion ||
-              !liveQuestionEventId ||
-              liveQuestionEventId !== reqEventId ||
-              !lastEventMatches
-            ) {
-              void triggerPostMutationRefresh()
-              return {
-                ok: false,
-                code: 'ITEM_CHANGED',
-                message: '该审批事项状态、版本或归属已变更，已取消发送并刷新列表'
-              }
-            }
-
-            const liveDecisions = parseDecisions(liveItem)
-            if (isComplexDecisionSet(liveDecisions)) {
-              void triggerPostMutationRefresh()
-              return {
-                ok: false,
-                code: 'MANUAL_REVIEW_REQUIRED',
-                message: '该事项包含多题或多选决策，禁止快捷或自定义直发，请点击「原对话」完整作答'
-              }
-            }
-
-            if (hasChoiceInput || !custom) {
-              const qIdx = input.questionIndex as number
-              const cIdx = input.choiceIndex as number
-              const targetGroup = liveDecisions[qIdx]
-              const targetOption = targetGroup?.options?.[cIdx]
-              if (!targetGroup || !targetOption || targetOption.label !== choice) {
+            const preCheckFailure = verifyDispatchState()
+            if (preCheckFailure) {
+              if (preCheckFailure.code === 'ITEM_CHANGED') {
                 void triggerPostMutationRefresh()
+              }
+              return {
+                ok: false,
+                code: preCheckFailure.code,
+                message: preCheckFailure.message
+              }
+            }
+
+            const verifyLiveBotItemResult = (
+              liveRes: ShowBotItemResult
+            ): { ok: true; payloadText: string } | { ok: false; code: string; message: string } => {
+              if (context?.signal?.aborted) {
+                return { ok: false, code: 'ABORTED', message: '请求已取消' }
+              }
+              if (!liveRes.ok || !liveRes.item || liveRes.degraded || liveRes.partial) {
                 return {
                   ok: false,
-                  code: 'OPTION_MISMATCH',
-                  message: '审批问题或选项索引与最新内容不匹配，已取消发送并刷新列表'
+                  code: 'VERIFY_FAILED',
+                  message: '无法实时核对审批状态或核验结果降级，已阻止发送并刷新列表'
                 }
               }
-            } else if (liveDecisions.length > 0 && !liveDecisions[input.questionIndex as number]) {
-              void triggerPostMutationRefresh()
-              return {
-                ok: false,
-                code: 'OPTION_MISMATCH',
-                message: '审批问题索引无效，已取消发送并刷新列表'
+
+              const liveItem = liveRes.item
+              const liveSnoozed =
+                typeof liveItem.snoozedUntil === 'number' && liveItem.snoozedUntil > nowFn()
+              const liveUid = validateSafeId(liveItem.uid)
+              const liveChatId = bareSessionId(liveItem.chat?.id)
+              const liveOwnerName = validateSafeId(liveItem.owner?.name)
+              const liveOwnerBotId = validateSafeId(liveItem.owner?.botId)
+              const liveVersionValid = isNonNegSafeInt(liveItem.version)
+              const liveQuestionEventId = validateSafeId(
+                liveItem.question?.eventId || liveItem.lastEventId
+              )
+              const liveLastEventId = validateSafeId(liveItem.lastEventId)
+
+              const ownerMatches =
+                Boolean(liveOwnerName && liveOwnerName === reqBotName) &&
+                (!item.botId || !liveOwnerBotId || liveOwnerBotId === item.botId)
+
+              const lastEventMatches =
+                input.expectedLastEventId !== undefined
+                  ? Boolean(liveLastEventId && liveLastEventId === input.expectedLastEventId)
+                  : item.lastEventId
+                    ? Boolean(liveLastEventId && liveLastEventId === item.lastEventId)
+                    : true
+
+              if (
+                !isNeedsYouStatus(liveItem.status) ||
+                liveSnoozed ||
+                !liveUid ||
+                liveUid !== item.itemUid ||
+                !isNonNegSafeInt(liveItem.number) ||
+                (item.itemNumber !== undefined && liveItem.number !== item.itemNumber) ||
+                !ownerMatches ||
+                !liveChatId ||
+                liveChatId !== item.sessionId ||
+                !liveVersionValid ||
+                liveItem.version !== input.expectedVersion ||
+                !liveQuestionEventId ||
+                liveQuestionEventId !== reqEventId ||
+                !lastEventMatches
+              ) {
+                return {
+                  ok: false,
+                  code: 'ITEM_CHANGED',
+                  message: '该审批事项状态、版本或归属已变更，已取消发送并刷新列表'
+                }
               }
+
+              const liveDecisions = parseDecisions(liveItem)
+              const liveValidation = validateAndFormatDecisionSubmission(liveDecisions, input)
+              if (!liveValidation.ok) {
+                return {
+                  ok: false,
+                  code: liveValidation.code,
+                  message: liveValidation.message
+                }
+              }
+              answerText = liveValidation.answerText
+              const payloadText = item.itemNumber
+                ? `[审批决策 · 事项 #${item.itemNumber}「${item.title}」]\n${answerText}`
+                : answerText
+              return { ok: true, payloadText }
+            }
+
+            if (cli.verifyAndSendBotItemApproval) {
+              // Atomic single-slot path: acquires 1 semaphore slot, runs live `showBotItem`,
+              // runs `verifyLiveBotItemResult` + synchronous `beforeSpawn`, and executes `agent send`
+              // WITHOUT ever releasing the slot in between.
+              sent = await cli.verifyAndSendBotItemApproval({
+                itemUid: item.itemUid,
+                sessionId: item.sessionId,
+                botName: item.botName,
+                verifyLiveItem: verifyLiveBotItemResult,
+                beforeSpawn: () => {
+                  const failure = verifyDispatchState()
+                  if (failure) {
+                    preSpawnFailure = failure
+                    return failure.message
+                  }
+                  return null
+                }
+              })
+            } else {
+              // Fallback for lightweight unit-test mock CLIs without semaphore slot orchestration
+              const liveRes = await cli.showBotItem(item.itemUid)
+              const verified = verifyLiveBotItemResult(liveRes)
+              if (!verified.ok) {
+                if (verified.code !== 'ABORTED') {
+                  void triggerPostMutationRefresh()
+                }
+                return { ok: false, code: verified.code, message: verified.message }
+              }
+              const postLiveCheck = verifyDispatchState()
+              if (postLiveCheck) {
+                if (postLiveCheck.code === 'ITEM_CHANGED') {
+                  void triggerPostMutationRefresh()
+                }
+                return { ok: false, code: postLiveCheck.code, message: postLiveCheck.message }
+              }
+              sent = await cli.sendChatReply(item.sessionId, verified.payloadText, item.botName, {
+                beforeSpawn: () => {
+                  const failure = verifyDispatchState()
+                  if (failure) {
+                    preSpawnFailure = failure
+                    return failure.message
+                  }
+                  return null
+                }
+              })
             }
           } else {
             // agent_blocked: require non-empty expectedUpdatedAt AND versionKey matching both lastSnapshot and live agent
+            const choice =
+              input.choiceLabel !== undefined ? validateMessageText(input.choiceLabel, 2000) : null
+            const custom = input.customText !== undefined ? validateMessageText(input.customText) : null
+            if (input.choiceLabel !== undefined && !choice) {
+              return { ok: false, code: 'INVALID_INPUT', message: '选项文本无效或包含非法字符' }
+            }
+            if (input.customText !== undefined && !custom) {
+              return { ok: false, code: 'INVALID_INPUT', message: '自定义回复无效或包含非法字符' }
+            }
+            answerText = choice && custom ? `${choice}\n\n${custom}` : custom || choice || ''
+            if (!answerText) {
+              return { ok: false, code: 'INVALID_INPUT', message: '请选择一个选项或输入回复内容' }
+            }
+
             if (!item.canQuickReply) {
               return {
                 ok: false,
@@ -782,128 +887,124 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}):
                 message: '会话状态已变更，已取消发送并刷新列表'
               }
             }
-
-            const liveAgents = await cli.listAgents()
-            if (context?.signal?.aborted) {
-              return { ok: false, code: 'ABORTED', message: '请求已取消' }
-            }
-            // Reject if live agent list failed, truncated, degraded, or partial!
-            if (
-              !liveAgents.ok ||
-              liveAgents.truncated ||
-              liveAgents.degraded ||
-              liveAgents.partial
-            ) {
-              void triggerPostMutationRefresh()
+            if (!item.sessionId) {
               return {
                 ok: false,
-                code: 'VERIFY_FAILED',
-                message: '实时核对会话列表不完整或已降级，已阻止发送并刷新列表'
+                code: 'NO_CHAT_SESSION',
+                message: '未能找到可回传的对话会话，请点击「原对话」处理'
               }
             }
-            const liveAgent = liveAgents.data.find(
-              (a) => bareSessionId(a.orcaSessionId) === bareSessionId(item.sessionId)
-            )
-            const liveState = (liveAgent?.state || liveAgent?.mainAgentState || '').toLowerCase()
-            const hasValidLiveUpdatedAt =
-              typeof liveAgent?.updatedAt === 'number' &&
-              Number.isFinite(liveAgent.updatedAt) &&
-              liveAgent.updatedAt > 0
-            if (
-              !liveAgent ||
-              !hasValidLiveUpdatedAt ||
-              (liveState !== 'blocked' && liveState !== 'waiting') ||
-              liveAgent.updatedAt !== input.expectedUpdatedAt ||
-              `${liveState}:${Math.floor(liveAgent.updatedAt as number)}` !== reqVersionKey
-            ) {
-              void triggerPostMutationRefresh()
+
+            const preCheckFailure = verifyDispatchState()
+            if (preCheckFailure) {
+              if (preCheckFailure.code === 'ITEM_CHANGED') {
+                void triggerPostMutationRefresh()
+              }
               return {
                 ok: false,
-                code: 'ITEM_CHANGED',
-                message: '该会话已不再等待确认或状态/时间戳不匹配，已取消发送并刷新列表'
+                code: preCheckFailure.code,
+                message: preCheckFailure.message
               }
+            }
+
+            const verifyLiveAgentsResult = (
+              liveAgents: CliFetchResult<RawAgent[]>
+            ): { ok: true } | { ok: false; code: string; message: string } => {
+              if (context?.signal?.aborted) {
+                return { ok: false, code: 'ABORTED', message: '请求已取消' }
+              }
+              if (
+                !liveAgents.ok ||
+                liveAgents.truncated ||
+                liveAgents.degraded ||
+                liveAgents.partial
+              ) {
+                return {
+                  ok: false,
+                  code: 'VERIFY_FAILED',
+                  message: '实时核对会话列表不完整或已降级，已阻止发送并刷新列表'
+                }
+              }
+              const liveAgent = liveAgents.data.find(
+                (a) => bareSessionId(a.orcaSessionId) === bareSessionId(item.sessionId)
+              )
+              const liveState = (liveAgent?.state || liveAgent?.mainAgentState || '').toLowerCase()
+              const hasValidLiveUpdatedAt =
+                typeof liveAgent?.updatedAt === 'number' &&
+                Number.isFinite(liveAgent.updatedAt) &&
+                liveAgent.updatedAt > 0
+              if (
+                !liveAgent ||
+                !hasValidLiveUpdatedAt ||
+                (liveState !== 'blocked' && liveState !== 'waiting') ||
+                liveAgent.updatedAt !== input.expectedUpdatedAt ||
+                `${liveState}:${Math.floor(liveAgent.updatedAt as number)}` !== reqVersionKey
+              ) {
+                return {
+                  ok: false,
+                  code: 'ITEM_CHANGED',
+                  message: '该会话已不再等待确认或状态/时间戳不匹配，已取消发送并刷新列表'
+                }
+              }
+              return { ok: true }
+            }
+
+            if (cli.verifyAndSendBlockedAgentApproval) {
+              sent = await cli.verifyAndSendBlockedAgentApproval({
+                sessionId: item.sessionId,
+                botName: item.botName,
+                payloadText: answerText,
+                verifyLiveAgents: verifyLiveAgentsResult,
+                beforeSpawn: () => {
+                  const failure = verifyDispatchState()
+                  if (failure) {
+                    preSpawnFailure = failure
+                    return failure.message
+                  }
+                  return null
+                }
+              })
+            } else {
+              const liveAgents = await cli.listAgents()
+              const verified = verifyLiveAgentsResult(liveAgents)
+              if (!verified.ok) {
+                if (verified.code !== 'ABORTED') {
+                  void triggerPostMutationRefresh()
+                }
+                return { ok: false, code: verified.code, message: verified.message }
+              }
+              const postLiveCheck = verifyDispatchState()
+              if (postLiveCheck) {
+                if (postLiveCheck.code === 'ITEM_CHANGED') {
+                  void triggerPostMutationRefresh()
+                }
+                return { ok: false, code: postLiveCheck.code, message: postLiveCheck.message }
+              }
+              sent = await cli.sendChatReply(item.sessionId, answerText, item.botName, {
+                beforeSpawn: () => {
+                  const failure = verifyDispatchState()
+                  if (failure) {
+                    preSpawnFailure = failure
+                    return failure.message
+                  }
+                  return null
+                }
+              })
             }
           }
 
-          // Synchronous pre-dispatch / pre-spawn re-verification against the CURRENT latest `lastSnapshot`
-          // Executed both right before enqueuing AND again inside `beforeSpawn` after acquiring the CLI
-          // semaphore slot right before `execFile`, eliminating the queue-wait TOCTOU window.
-          const verifyDispatchState = (): { code: string; message: string } | null => {
-            if (context?.signal?.aborted) {
-              return { code: 'ABORTED', message: '请求已取消' }
-            }
-            const latestSnap = lastSnapshot
-            if (!latestSnap || latestSnap.stale) {
+          if (!sent || !sent.ok) {
+            if (sent?.rejectedByVerifier) {
+              const rCode = sent.rejectCode || 'VERIFY_FAILED'
+              if (rCode !== 'ABORTED') {
+                void triggerPostMutationRefresh()
+              }
               return {
-                code: 'SNAPSHOT_STALE',
-                message: '核验期间数据已进入降级模式，已阻止发送'
+                ok: false,
+                code: rCode,
+                message: sent.rejectMessage || sent.error || '实时核验未通过，已取消发送'
               }
             }
-            const latestItem = latestSnap.approvals.find((a) => a.id === item.id)
-            if (
-              !latestItem ||
-              latestItem.kind !== item.kind ||
-              latestItem.versionKey !== item.versionKey ||
-              latestItem.sessionId !== item.sessionId ||
-              latestItem.botName !== item.botName ||
-              latestItem.botId !== item.botId ||
-              latestItem.itemUid !== item.itemUid ||
-              latestItem.itemNumber !== item.itemNumber ||
-              latestItem.requiresManualReview ||
-              latestItem.canQuickReply === false ||
-              isComplexDecisionSet(latestItem.decisions)
-            ) {
-              return {
-                code: 'ITEM_CHANGED',
-                message: '审批期间事项已更新、移除或变为复杂决策，已中止发送，请重新核对'
-              }
-            }
-            if (isApprovalAnswered(state, item.id, item.versionKey, nowFn())) {
-              return {
-                code: 'ALREADY_ANSWERED',
-                message: '该审批版本已提交，请勿重复操作'
-              }
-            }
-            return null
-          }
-
-          const preCheckFailure = verifyDispatchState()
-          if (preCheckFailure) {
-            if (preCheckFailure.code === 'ITEM_CHANGED') {
-              void triggerPostMutationRefresh()
-            }
-            return {
-              ok: false,
-              code: preCheckFailure.code,
-              message: preCheckFailure.message
-            }
-          }
-
-          if (!item.sessionId) {
-            return {
-              ok: false,
-              code: 'NO_CHAT_SESSION',
-              message: '未能找到可回传的对话会话，请点击「原对话」处理'
-            }
-          }
-
-          const payloadText =
-            item.kind === 'bot_item' && item.itemNumber
-              ? `[审批决策 · 事项 #${item.itemNumber}「${item.title}」]\n${answerText}`
-              : answerText
-
-          let preSpawnFailure: { code: string; message: string } | null = null
-          const sent = await cli.sendChatReply(item.sessionId, payloadText, item.botName, {
-            beforeSpawn: () => {
-              const failure = verifyDispatchState()
-              if (failure) {
-                preSpawnFailure = failure
-                return failure.message
-              }
-              return null
-            }
-          })
-          if (!sent.ok) {
             if (preSpawnFailure) {
               const fail = preSpawnFailure as { code: string; message: string }
               if (fail.code === 'ITEM_CHANGED') {
@@ -915,7 +1016,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}):
                 message: fail.message
               }
             }
-            if (sent.status === 'outcome_unknown') {
+            if (sent?.status === 'outcome_unknown') {
               scheduleRefresh(1500)
               return {
                 ok: false,
@@ -927,8 +1028,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}):
             }
             return {
               ok: false,
-              code: sent.code || 'SEND_FAILED',
-              message: sent.error || '发送审批决策失败'
+              code: sent?.code || 'SEND_FAILED',
+              message: sent?.error || '发送审批决策失败'
             }
           }
 
