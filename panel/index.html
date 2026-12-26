@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Triage</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app" role="application" aria-label="Triage 审批与跟进收件箱">
+      <header class="topbar">
+        <div class="segmented" role="tablist" aria-label="视图切换">
+          <button
+            type="button"
+            class="seg-btn is-active"
+            role="tab"
+            data-tab="inbox"
+            aria-selected="true"
+          >
+            <span>待处理</span>
+            <span class="seg-count" id="count-inbox">0</span>
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            role="tab"
+            data-tab="running"
+            aria-selected="false"
+          >
+            <span>进行中</span>
+            <span class="seg-count" id="count-running">0</span>
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            role="tab"
+            data-tab="archived"
+            aria-selected="false"
+          >
+            <span>已归档</span>
+          </button>
+        </div>
+
+        <div class="topbar-actions">
+          <button
+            type="button"
+            class="icon-btn"
+            id="btn-filter"
+            title="按 Bot 或工作区筛选"
+            aria-label="按 Bot 或工作区筛选"
+            aria-expanded="false"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2.5 3.5h11l-4.2 5v3.5l-2.6 1.2V8.5l-4.2-5z" />
+            </svg>
+            <span class="filter-dot" id="filter-dot" hidden></span>
+          </button>
+          <button
+            type="button"
+            class="icon-btn"
+            id="btn-shortcuts"
+            title="键盘快捷键"
+            aria-label="键盘快捷键"
+            aria-expanded="false"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="1.8" y="3.5" width="12.4" height="9" rx="1.8" />
+              <path d="M4.5 6.5h1M7.5 6.5h1M10.5 6.5h1M4.5 9.5h7" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            class="icon-btn"
+            id="btn-refresh"
+            title="刷新"
+            aria-label="刷新"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7" />
+              <path d="M13.5 2.8v2.7h-2.7" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <div id="filter-bar" class="filter-bar" hidden></div>
+
+      <div id="shortcuts-popover" class="shortcuts-popover" hidden>
+        <div class="shortcuts-grid">
+          <span class="sc-item"><kbd>j</kbd><kbd>k</kbd> 切换条目</span>
+          <span class="sc-item"><kbd>1</kbd>–<kbd>9</kbd> 一键审批</span>
+          <span class="sc-item"><kbd>r</kbd> 内联回复</span>
+          <span class="sc-item"><kbd>e</kbd> 完成归档</span>
+          <span class="sc-item"><kbd>↵</kbd> 跳转原对话</span>
+          <span class="sc-item"><kbd>Esc</kbd> 收起</span>
+        </div>
+      </div>
+
+      <div id="banner" class="banner" hidden></div>
+
+      <main id="content" class="content" tabindex="-1"></main>
+
+      <footer id="running-bar" class="running-bar" hidden></footer>
+
+      <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    </div>
+
+    <script src="./app.js"></script>
+  </body>
+</html>

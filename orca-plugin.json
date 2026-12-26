@@ -1,0 +1,125 @@
+{
+  "manifestVersion": 2,
+  "id": "triage-inbox",
+  "name": "Triage",
+  "version": "1.0.0",
+  "description": "Keyboard-first approval and review inbox for your local Orca instance: aggregates Bot Needs-you decisions, real-titled review threads, and collapsed running tasks via the local Orca CLI with live state verification and zero third-party telemetry.",
+  "license": "MIT",
+  "repository": "https://github.com/Paper-blue/triage-inbox",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Triage approval and review inbox panel rendered side by side in dark and light themes"
+  },
+  "engines": {
+    "orca": ">=1.4.287"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "triage",
+        "title": "Triage",
+        "icon": {
+          "path": "M2.5 12V18.5A2.5 2.5 0 0 0 5 21H19A2.5 2.5 0 0 0 21.5 18.5V12M2.5 12H8L9.5 15.5H14.5L16 12H21.5M7.5 6.5L11 10L17 3.5",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
+        "entry": "panel/index.html"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "commands": [
+      {
+        "id": "toggle-sidebar",
+        "title": "Triage: Toggle Approval & Review Inbox",
+        "action": "sidebar.right.toggle"
+      },
+      {
+        "id": "refresh",
+        "title": "Triage: Refresh Inbox Now"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "toggle-sidebar",
+        "key": "Mod+Alt+T"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "triage-badge",
+        "text": "Triage",
+        "icon": "check",
+        "tone": "neutral",
+        "tooltip": "Toggle Triage Inbox (Mod+Alt+T)",
+        "command": "toggle-sidebar"
+      }
+    ],
+    "settings": [
+      {
+        "key": "defaultScope",
+        "title": "Default Scope",
+        "description": "Aggregate all Bots and workspaces by default, or follow only the focused workspace.",
+        "type": "string",
+        "default": "all",
+        "enum": ["all", "focused"],
+        "enumLabels": ["All Bots & Workspaces", "Focused Workspace Only"]
+      },
+      {
+        "key": "seedRecentHours",
+        "title": "Initial Import Window (hours)",
+        "description": "On first run, keep completed chats active within this many hours in To Review and auto-archive older threads (newer replies still resurface automatically).",
+        "type": "number",
+        "default": 48,
+        "minimum": 0,
+        "maximum": 720
+      },
+      {
+        "key": "notifyOnNeedsYou",
+        "title": "Desktop Notifications for New Approvals",
+        "description": "Show a privacy-safe count-only desktop notification when new Needs-you items arrive.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "themeMode",
+        "title": "Panel Theme",
+        "description": "Follow Orca theme automatically, or pin dark or light mode.",
+        "type": "string",
+        "default": "auto",
+        "enum": ["auto", "dark", "light"],
+        "enumLabels": ["Follow Orca", "Dark", "Light"]
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}
